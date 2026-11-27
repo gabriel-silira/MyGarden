@@ -16,7 +16,8 @@ bool sameRequest(const Request& a, const Request& b) {
 
 bool validRequest(const Request& request) {
   return request.sequence > 0 && request.durationMs >= kMinimumPulseMs &&
-         request.durationMs <= kMaximumPulseMs &&
+         request.durationMs <= (request.mode == Mode::Manual ?
+                                kMaximumManualPulseMs : kMaximumPulseMs) &&
          (request.mode == Mode::Manual || request.mode == Mode::Automatic) &&
          std::isfinite(request.minimum) && std::isfinite(request.target) &&
          request.minimum >= 0 && request.minimum < request.target &&
@@ -44,6 +45,27 @@ bool calibratedMoisture(const Calibration& calibration, int raw,
   moisture = result;
   return true;
 }
+
+void AutonomousPolicy::observe(const SensorSample& sample, uint32_t nowMs,
+                               float minimum) {
+  const bool dry = sample.valid && sample.calibrated &&
+                   std::isfinite(sample.moisture) &&
+                   sample.moisture >= 0 && sample.moisture < minimum &&
+                   elapsed(nowMs, sample.sampledAtMs) <= kMaximumSampleAgeMs;
+  if (!dry) { dry_ = false; return; }
+  if (!dry_) { dry_ = true; drySinceMs_ = nowMs; }
+}
+
+bool AutonomousPolicy::ready(uint32_t nowMs, int64_t unixMs,
+                             int64_t lastStartUnixMs) const {
+  return dry_ && elapsed(nowMs, drySinceMs_) >= kAutonomousDryConfirmMs &&
+         unixMs > 0 && lastStartUnixMs >= 0 &&
+         (lastStartUnixMs == 0 ||
+          (unixMs >= lastStartUnixMs &&
+           unixMs - lastStartUnixMs >= kAutonomousRestMs));
+}
+
+void AutonomousPolicy::reset() { dry_ = false; }
 
 SafetyController::SafetyController(bool hardwareEnabled, bool automaticAllowed)
     : hardwareEnabled_(hardwareEnabled), automaticAllowed_(automaticAllowed) {}
@@ -93,7 +115,9 @@ Result SafetyController::start(const Request& request, uint32_t nowMs,
   if (request.mode == Mode::Automatic && !automaticAllowed_) {
     return Result::AutomaticDisabled;
   }
-  if (sample_.moisture >= request.target) return Result::TargetReached;
+  if (request.mode == Mode::Automatic && sample_.moisture >= request.target) {
+    return Result::TargetReached;
+  }
   if (request.mode == Mode::Automatic && sample_.moisture >= request.minimum) {
     return Result::NotDry;
   }
@@ -172,7 +196,8 @@ void SafetyController::tick(uint32_t nowMs, bool networkConnected) {
   event.actualDurationMs = elapsed(nowMs, event.startedAtMs);
   if (event.actualDurationMs >= event.request.durationMs) {
     finish(nowMs, StopReason::DurationElapsed);
-  } else if (sample_.moisture >= event.request.target) {
+  } else if (event.request.mode == Mode::Automatic &&
+             sample_.moisture >= event.request.target) {
     finish(nowMs, StopReason::TargetReached);
   }
 }

@@ -6,21 +6,22 @@ Aplicativo desenvolvido em Flutter para acompanhar plantas e organizar os cuidad
 
 - Cadastro, edição e remoção de plantas.
 - Escolha e alteração do ícone da planta entre hortelã, cidreira e cebolinha.
-- Visão geral do jardim com umidade do solo e temperatura simuladas.
+- Visão geral do jardim com umidade real da planta vinculada ao ESP32 e dados simulados nas demais.
 - Monitoramento com gráficos e histórico local persistente por planta, com filtros de período e opção Tudo.
 - Botão para apagar todo o histórico da planta selecionada, com confirmação e preservação do cadastro.
-- Irrigação manual e automática em modo de simulação, com limites configuráveis por planta.
+- Controle manual e parada da bomba real, com rega automática local controlada pelo ESP32.
+- Simulação preservada para plantas sem dispositivo físico.
 - Configuração do nome do jardim e exibição da temperatura.
 - Temas claro, escuro e do sistema, com ícones e tela de carregamento.
 - Salvamento local dos cadastros e preferências.
 
-**A versão atual funciona inteiramente em simulação.** Ainda não recebe dados de sensores nem aciona uma bomba real. A irrigação automática é avaliada ao atualizar as leituras; não há monitoramento em segundo plano. Leituras e irrigações são gravadas localmente e recuperadas ao reabrir o aplicativo. As 24 leituras demonstrativas iniciais não são recriadas a cada abertura.
+**O MyGarden 1.0.0 pode controlar o ESP32.** Em Configurações → Sensores e dispositivos, informe o IP que aparece no monitor do ESP32, copie o valor de `MYGARDEN_API_TOKEN` de `firmware/include/secrets.h` e escolha a planta vinculada. Em Monitoramento aparecem umidade e estado reais; em Irrigação há pulso manual de até 5 segundos, mesmo com solo úmido, parada e opção para ativar ou pausar a rega automática local. O app não precisa ficar aberto para a rega automática. Leituras e irrigações são gravadas localmente e recuperadas ao reabrir o aplicativo; registros anteriores de simulação são preservados e identificados pela origem.
 
 O histórico fica em uma base local separada das preferências (arquivo no Android e IndexedDB no navegador), sem limite automático de 500 leituras ou 200 irrigações. Excluir uma planta remove seus registros; excluir dados/desinstalar o app pode apagá-los. Não há backup ou sincronização em nuvem. Na web, cada navegador e endereço possui seus próprios registros. Falhas ao salvar são indicadas no app e os registros pendentes são tentados novamente ao atualizar, enquanto a sessão permanece aberta.
 
-## Integração futura com Arduino
+## ESP32 e limites
 
-O [firmware C++ do ESP32](../firmware/README.md) foi preparado para o protótipo com um sensor de solo e uma bomba, incluindo API HTTP local, calibração e limites de acionamento. O aplicativo continua em simulação e ainda não envia comandos a esse firmware. Após a montagem, será necessário implementar o adaptador de comunicação, vincular uma planta ao dispositivo e validar o circuito em bancada. Consulte o [protocolo](../firmware/API.md) e o [plano de integração](../firmware/INTEGRACAO_APP.md). Nenhum hardware foi gravado ou acionado nesta etapa.
+O [firmware C++ do ESP32](../firmware/README.md) 0.2.2 foi testado com água real. O app usa HTTP na mesma rede Wi-Fi para ler estado e enviar comandos; o token é salvo nas preferências locais do celular e não é criptografado pelo app. Use somente rede local de confiança. O app valida `plantId` e `deviceId` para não vincular outra placa ao mesmo cadastro. O ESP32 ainda depende do USB do computador na montagem atual; para uso independente falta alimentar a entrada USB do DevKit a partir da fonte de 5 V, com a polaridade e capacidade verificadas. Veja o [protocolo](../firmware/API.md) e os [detalhes da integração](../firmware/INTEGRACAO_APP.md).
 
 ## Executar o projeto
 

@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 
 import '../data/garden_repository.dart';
+import '../data/esp32_device.dart';
 import '../data/preferences_store.dart';
 import '../data/history_store.dart';
 import '../domain/models.dart';
@@ -11,10 +12,15 @@ import '../domain/models.dart';
 class GardenController extends ChangeNotifier {
   GardenController({
     required this.repository,
+    Esp32Device? device,
     required this.preferencesStore,
     HistoryStore? historyStore,
-  }) : historyStore = historyStore ?? MemoryHistoryStore();
+  }) : device = device ?? Esp32Device(),
+       historyStore = historyStore ?? MemoryHistoryStore() {
+    this.device.addListener(_onDeviceChanged);
+  }
   final GardenRepository repository;
+  final Esp32Device device;
   final PreferencesStore preferencesStore;
   final HistoryStore historyStore;
   final List<Plant> _plants = [
@@ -70,12 +76,52 @@ class GardenController extends ChangeNotifier {
   SimulationScenario get scenario => repository is SimulationControl
       ? (repository as SimulationControl).scenario
       : SimulationScenario.balanced;
-  bool get canIrrigate =>
-      !busy &&
-      latest != null &&
-      error == null &&
-      repository.source == DataSource.simulated &&
-      repository.connection == DeviceConnection.simulated;
+  bool get physicalPlant => device.isBoundTo(selectedId);
+  bool get canIrrigate {
+    if (busy || latest == null || error != null) return false;
+    if (physicalPlant) {
+      final state = device.snapshot;
+      return device.error == null &&
+          !device.controlling &&
+          state != null &&
+          !state.running &&
+          state.sampleValid &&
+          state.calibrated &&
+          state.moisture != null &&
+          state.cooldownMs == 0;
+    }
+    return repository.connection == DeviceConnection.simulated;
+  }
+
+  void _onDeviceChanged() {
+    if (!initialized) return;
+    final state = device.snapshot;
+    if (state != null && device.link != null) {
+      final id = device.link!.plantId;
+      if (selectedId == id) error = device.error;
+      final reading = state.readingFor(id);
+      if (reading != null && device.error == null) {
+        final previous = _history[id]
+            ?.where((r) => r.source == DataSource.device)
+            .lastOrNull;
+        _latest[id] = reading;
+        if (previous == null ||
+            reading.timestamp.difference(previous.timestamp).inSeconds >= 30) {
+          _record(reading, id);
+          unawaited(_flushHistory());
+        }
+      }
+      final event = state.finishedEvent;
+      if (event != null && !_events.any((e) => e.id == event.id)) {
+        _events.insert(0, event);
+        _pendingEvents.add(event);
+        unawaited(_flushHistory());
+      }
+      pump = state.running ? PumpState.running : PumpState.idle;
+    }
+    _emit();
+  }
+
   void _emit() {
     if (!_disposed) notifyListeners();
   }
@@ -109,17 +155,26 @@ class GardenController extends ChangeNotifier {
     } catch (_) {
       _preferencesWarning = 'Não foi possível recuperar as preferências. Usando os padrões desta sessão.';
     }
+    await device.restore();
     // Apply restored appearance while readings are still loading.
     _emit();
     for (final plant in _plants) {
       try {
-        await _restoreHistory(plant, seedDemonstration: true);
+        await _restoreHistory(
+          plant,
+          seedDemonstration: !device.isBoundTo(plant.id),
+        );
       } catch (_) {
         _historyWarning = 'Não foi possível abrir o histórico salvo. Os registros anteriores serão preservados.';
       }
       try {
         _record(
-          await repository.read(plant, temperatureEnabled: temperatureEnabled),
+          device.isBoundTo(plant.id)
+              ? device.snapshot?.readingFor(plant.id)
+              : await repository.read(
+                  plant,
+                  temperatureEnabled: temperatureEnabled,
+                ),
           plant.id,
         );
       } catch (e) {
@@ -129,6 +184,31 @@ class GardenController extends ChangeNotifier {
     await _flushHistory();
     initialized = true;
     busy = false;
+    _onDeviceChanged();
+    _emit();
+  }
+
+  Future<void> connectDevice({
+    required String host,
+    required String token,
+    required String plantId,
+  }) async {
+    if (busy || !_plants.any((p) => p.id == plantId)) return;
+    await device.connect(host: host, token: token, plantId: plantId);
+    final index = _plants.indexWhere((p) => p.id == plantId);
+    _plants[index] = _plants[index].withDeviceId(device.link!.deviceId);
+    error = null;
+    await _save();
+    _onDeviceChanged();
+  }
+
+  Future<void> disconnectDevice() async {
+    final id = device.link?.plantId;
+    await device.disconnect();
+    final index = _plants.indexWhere((p) => p.id == id);
+    if (index >= 0) _plants[index] = _plants[index].withDeviceId(null);
+    if (id != null) _latest.remove(id);
+    await _save();
     _emit();
   }
 
@@ -259,10 +339,18 @@ class GardenController extends ChangeNotifier {
     error = null;
     _emit();
     try {
-      final reading = await repository.read(
-        plant,
-        temperatureEnabled: temperatureEnabled,
-      );
+      if (device.isBoundTo(plant.id)) {
+        await device.refresh();
+        if (device.error != null) {
+          throw GardenException('device_error', device.error!);
+        }
+      }
+      final reading = device.isBoundTo(plant.id)
+          ? device.snapshot?.readingFor(plant.id)
+          : await repository.read(
+              plant,
+              temperatureEnabled: temperatureEnabled,
+            );
       _record(reading, plant.id);
       if (reading != null &&
           repository.source == DataSource.simulated &&
@@ -275,7 +363,9 @@ class GardenController extends ChangeNotifier {
     } finally {
       await _flushHistory();
       busy = false;
-      pump = PumpState.idle;
+      pump = physicalPlant && device.snapshot?.running == true
+          ? PumpState.running
+          : PumpState.idle;
       _emit();
     }
   }
@@ -283,13 +373,31 @@ class GardenController extends ChangeNotifier {
   Future<void> _irrigate(Plant plant, IrrigationMode mode) async {
     pump = PumpState.running;
     _emit();
-    final event = await repository.irrigate(plant, mode: mode);
-    _events.insert(0, event);
-    _pendingEvents.add(event);
+    IrrigationEvent event;
+    if (device.isBoundTo(plant.id)) {
+      await device.water(seconds: 5, target: 65);
+      event =
+          device.snapshot?.finishedEvent ??
+          (throw const GardenException(
+            'result_unknown',
+            'O ESP32 não confirmou o fim da irrigação. Confira o estado.',
+          ));
+    } else {
+      event = await repository.irrigate(plant, mode: mode);
+    }
+    if (!_events.any((old) => old.id == event.id)) {
+      _events.insert(0, event);
+      _pendingEvents.add(event);
+    }
     // Persist a completed irrigation even if its following sensor read fails.
     await _flushHistory();
     _record(
-      await repository.read(plant, temperatureEnabled: temperatureEnabled),
+      device.isBoundTo(plant.id)
+          ? device.snapshot?.readingFor(plant.id)
+          : await repository.read(
+              plant,
+              temperatureEnabled: temperatureEnabled,
+            ),
       plant.id,
     );
   }
@@ -315,6 +423,27 @@ class GardenController extends ChangeNotifier {
       _emit();
     }
     return success;
+  }
+
+  Future<bool> waterDevice() async {
+    if (!physicalPlant || !canIrrigate || selectedPlant == null) return false;
+    busy = true;
+    error = null;
+    _emit();
+    try {
+      await _irrigate(selectedPlant!, IrrigationMode.manual);
+      return true;
+    } catch (e) {
+      error = _message(e);
+      return false;
+    } finally {
+      await _flushHistory();
+      busy = false;
+      pump = device.snapshot?.running == true
+          ? PumpState.running
+          : PumpState.idle;
+      _emit();
+    }
   }
 
   Future<void> setScenario(SimulationScenario value) async {
@@ -424,6 +553,7 @@ class GardenController extends ChangeNotifier {
   Future<void> removePlant(String id) async {
     if (busy) return;
     busy = true;
+    if (device.isBoundTo(id)) await device.disconnect();
     _plants.removeWhere((p) => p.id == id);
     _history.remove(id);
     _latest.remove(id);
@@ -450,6 +580,8 @@ class GardenController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    device.removeListener(_onDeviceChanged);
+    device.dispose();
     repository.dispose();
     unawaited(
       (_historySaveQueue ?? Future<void>.value())

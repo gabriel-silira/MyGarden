@@ -6,20 +6,20 @@ Projeto pessoal para acompanhar plantas e organizar os cuidados com um jardim, r
 
 ```text
 app/        Aplicativo Flutter para Android, com suporte web para testes
-firmware/   Firmware C++ ESP32 e protocolo local para a futura integração física
+firmware/   Firmware C++ ESP32 e protocolo local usado pelo aplicativo
 ```
 
-## O que funciona hoje
+## Aplicativo 1.0.0
 
 - Cadastro, edição e remoção de plantas.
 - Escolha de ícone por planta: hortelã, cidreira ou cebolinha.
-- Umidade do solo e temperatura simuladas, com gráficos e histórico salvo por planta.
+- Umidade real da planta vinculada ao ESP32; outras plantas podem usar o simulador.
 - Exclusão manual do histórico de uma planta, com confirmação, mantendo seu cadastro.
-- Irrigação manual e automática simuladas, com limites por planta.
+- Rega automática local pelo ESP32 e controle manual/parada pelo app; simulação para plantas não vinculadas.
 - Temas claro, escuro e do sistema.
 - Salvamento local dos cadastros e preferências.
 
-**O aplicativo ainda funciona inteiramente em simulação.** Não recebe leituras de sensores físicos nem aciona uma bomba real. Leituras e irrigações ficam salvas neste dispositivo após fechar e reabrir o app; não há monitoramento em segundo plano.
+**A hortelã pode ser vinculada ao ESP32** em Configurações → Sensores e dispositivos, informando o IP e o token local. O app mostra a umidade real, o estado da bomba, permite um pulso manual de até 5 segundos, parada e ativação da rega automática. O ESP32 decide a rega automática mesmo com o app fechado. O histórico do app continua salvo neste dispositivo; outras plantas podem permanecer simuladas.
 
 O histórico não expira automaticamente. Excluir uma planta remove seus registros. Não há backup em nuvem: desinstalar o app ou limpar seus dados pode apagar o histórico. Na prévia web, os registros pertencem ao navegador e endereço usados, sem sincronização com o celular.
 
@@ -35,6 +35,6 @@ flutter run
 
 Os comandos Flutter devem ser executados dentro de `app/`. Consulte o [README do aplicativo](app/README.md) para mais detalhes.
 
-## Integração futura
+## ESP32 e alimentação
 
-O [firmware C++ do ESP32](firmware/README.md) foi preparado para um sensor de solo e uma bomba, com API HTTP local, calibração e limites de acionamento. O aplicativo continua em simulação: o adaptador Flutter, o vínculo com a planta e a validação do circuito serão feitos após a montagem. Não houve gravação em placa nem teste físico nesta etapa. Consulte o [protocolo](firmware/API.md) e o [plano de integração com o app](firmware/INTEGRACAO_APP.md).
+O [firmware C++ do ESP32](firmware/README.md) 0.2.2 foi gravado e a rega automática foi observada fisicamente: a bomba enviou água e parou quando a leitura atingiu o alvo. O app Android foi instalado por cima da versão anterior e a hortelã foi vinculada ao dispositivo. Para funcionar **sem o computador**, o ESP32 ainda precisa receber 5 V pela própria entrada USB a partir da fonte externa; a ligação exata depende do conector da fonte. Consulte o [protocolo](firmware/API.md) e os [detalhes da integração](firmware/INTEGRACAO_APP.md).

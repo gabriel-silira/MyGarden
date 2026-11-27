@@ -18,11 +18,16 @@
 // A tarefa de seguranca controla o prazo da bomba independentemente de HTTP.
 // Nunca manter este mutex durante rede, Serial, JSON ou escrita na flash.
 SemaphoreHandle_t stateMutex;
+SemaphoreHandle_t storageMutex;
 garden::SafetyController safety(config::kHardwareEnabled, config::kAutomaticAllowed);
+garden::AutonomousPolicy autonomous;
 WebServer server(80);
 Preferences preferences;
 bool storageReady = false;
 bool serverStarted = false;
+bool autonomousStorageHealthy = false;
+bool autonomyRequested = config::kAutonomousEnabled;
+int64_t lastWateringUnixMs = 0;
 char deviceId[40] = {};
 char bootId[33] = {};
 char hostName[32] = {};
@@ -39,6 +44,7 @@ garden::Calibration calibration{};
 
 // Um unico blob NVS evita combinar dry de uma gravacao com wet de outra.
 struct StoredCalibration { uint32_t version; int32_t dryRaw; int32_t wetRaw; };
+struct StoredWatering { uint32_t version; int64_t startedUnixMs; };
 struct EventClock { uint32_t sequence = 0; int64_t startedUnixMs = 0; };
 EventClock eventClocks[8];
 size_t nextEventClock = 0;
@@ -48,6 +54,7 @@ struct Snapshot {
   garden::Calibration calibration;
   bool running = false;
   bool armed = false;
+  bool autonomousReady = false;
   uint32_t lastSequence = 0;
   uint32_t cooldownMs = 0;
   uint32_t budgetUsedMs = 0;
@@ -99,6 +106,8 @@ Snapshot snapshot(uint32_t sequence = 0) {
   result.calibration = calibration;
   result.running = safety.running();
   result.armed = safety.armed();
+  result.autonomousReady = config::kAutonomousEnabled &&
+                           autonomousStorageHealthy && autonomyRequested;
   result.lastSequence = safety.lastAcceptedSequence();
   result.cooldownMs = safety.cooldownRemainingMs(now);
   result.budgetUsedMs = safety.budgetUsedMs(now);
@@ -136,6 +145,9 @@ Measurement sampleSoil() {
 
 void safetyTask(void*) {
   uint32_t lastSample = millis() - config::kSampleIntervalMs;
+  uint32_t lastAutoAttempt = 0;
+  bool attemptedAuto = false;
+  bool autoWasRunning = false;
   TickType_t wake = xTaskGetTickCount();
   for (;;) {
     const uint32_t now = millis();
@@ -143,6 +155,8 @@ void safetyTask(void*) {
     Measurement next;
     if (readNow) next = sampleSoil();
     const bool connected = WiFi.status() == WL_CONNECTED;
+    const int64_t nowUnixMs = wallMillis();
+    bool autoCandidate = false;
     lockState();
     if (readNow) {
       next.sample.calibrated = garden::calibrationValid(calibration);
@@ -151,11 +165,69 @@ void safetyTask(void*) {
       }
       measurement = next;
       safety.setSample(next.sample);
+      autonomous.observe(next.sample, next.sample.sampledAtMs,
+                         config::kAutonomousMinimum);
       lastSample = next.sample.sampledAtMs;
     }
-    safety.tick(millis(), connected);
+    // Uma rega autonoma ja iniciada termina localmente mesmo se o Wi-Fi cair.
+    // Comandos manuais pela API continuam sendo interrompidos pela perda da rede.
+    safety.tick(millis(), connected || autoWasRunning);
+    if (autoWasRunning && !safety.running()) {
+      safety.disarm(millis());
+      autoWasRunning = false;
+    }
+    const uint32_t decisionNow = millis();
+    const garden::Event* prior = safety.currentEvent();
+    const bool recentRun = prior && static_cast<uint32_t>(decisionNow - prior->startedAtMs) <
+                                         garden::kAutonomousRestMs;
+    autoCandidate = config::kAutonomousEnabled && autonomyRequested && readNow &&
+                    autonomousStorageHealthy && !safety.running() && !safety.armed() &&
+                    !recentRun &&
+                    (!attemptedAuto || static_cast<uint32_t>(decisionNow - lastAutoAttempt) >= 60000) &&
+                    autonomous.ready(decisionNow, nowUnixMs, lastWateringUnixMs) &&
+                    safety.cooldownRemainingMs(decisionNow) == 0 &&
+                    safety.budgetUsedMs(decisionNow) <= garden::kBudgetMaximumMs -
+                                                        config::kAutonomousPulseMs &&
+                    safety.lastAcceptedSequence() < UINT32_MAX;
     applyRelayLocked();
     unlockState();
+    if (autoCandidate) {
+      attemptedAuto = true;
+      lastAutoAttempt = millis();
+      const StoredWatering stored{1, nowUnixMs};
+      xSemaphoreTake(storageMutex, portMAX_DELAY);
+      const bool saved = preferences.putBytes("lastWater", &stored, sizeof(stored)) ==
+                         sizeof(stored);
+      xSemaphoreGive(storageMutex);
+      lockState();
+      if (!saved) autonomousStorageHealthy = false;
+      else {
+        lastWateringUnixMs = nowUnixMs; // Reserva ANTES de energizar, inclusive apos reset.
+        const uint32_t startNow = millis();
+        if (autonomyRequested && !safety.running() && !safety.armed() &&
+            safety.cooldownRemainingMs(startNow) == 0 &&
+            safety.budgetUsedMs(startNow) <= garden::kBudgetMaximumMs -
+                                             config::kAutonomousPulseMs &&
+            safety.lastAcceptedSequence() < UINT32_MAX &&
+            safety.arm(startNow, true) == garden::Result::Accepted) {
+          garden::Request request{};
+          request.sequence = safety.lastAcceptedSequence() + 1;
+          request.durationMs = config::kAutonomousPulseMs;
+          request.mode = garden::Mode::Automatic;
+          request.minimum = config::kAutonomousMinimum;
+          request.target = config::kAutonomousTarget;
+          if (safety.start(request, startNow, true) == garden::Result::Accepted) {
+            EventClock& clock = eventClocks[nextEventClock];
+            nextEventClock = (nextEventClock + 1) % 8;
+            clock.sequence = request.sequence;
+            clock.startedUnixMs = nowUnixMs;
+            autoWasRunning = true;
+          } else safety.disarm(startNow);
+        }
+      }
+      applyRelayLocked();
+      unlockState();
+    }
     vTaskDelayUntil(&wake, pdMS_TO_TICKS(config::kSafetyPeriodMs));
   }
 }
@@ -304,8 +376,9 @@ void statusHandler() {
   capabilities["soilMoisture"] = true;
   capabilities["temperature"] = false;
   capabilities["plantSlots"] = 1;
-  capabilities["autonomousIrrigation"] = false;
-  capabilities["automaticCommandsEnabled"] = config::kAutomaticAllowed;
+  capabilities["autonomousIrrigation"] = state.autonomousReady;
+  capabilities["autonomyConfigurable"] = config::kAutonomousEnabled;
+  capabilities["automaticCommandsEnabled"] = static_cast<bool>(MYGARDEN_AUTOMATIC_ENABLED);
   capabilities["persistentEventHistory"] = false;
   JsonObject pump = doc["pump"].to<JsonObject>();
   pump["state"] = !config::kPolarityConfirmed ? "unconfigured" : state.running ? "running" : "idle";
@@ -316,9 +389,10 @@ void statusHandler() {
   pump["armRemainingMs"] = state.armRemainingMs;
   pump["cooldownRemainingMs"] = state.cooldownMs;
   pump["budgetUsedMs"] = state.budgetUsedMs;
-  pump["budgetLimitMs"] = 30000;
+  pump["budgetLimitMs"] = garden::kBudgetMaximumMs;
   pump["budgetWindowMs"] = 3600000;
-  pump["maxPulseMs"] = 5000;
+  pump["maxPulseMs"] = garden::kMaximumPulseMs;
+  pump["maxManualPulseMs"] = garden::kMaximumManualPulseMs;
   JsonObject cal = doc["calibration"].to<JsonObject>();
   cal["confirmed"] = garden::calibrationValid(state.calibration);
   if (garden::calibrationValid(state.calibration)) {
@@ -374,6 +448,9 @@ void irrigationHandler() {
   }
   const String mode = input["mode"].as<String>();
   if (mode != "manual" && mode != "automatic") { fail(400, "invalid_mode"); return; }
+  if (mode == "automatic" && !MYGARDEN_AUTOMATIC_ENABLED) {
+    fail(409, "automatic_disabled"); return;
+  }
   garden::Request request{};
   request.sequence = input["sequence"];
   request.durationMs = input["durationMs"];
@@ -392,6 +469,21 @@ void irrigationHandler() {
   }
   applyRelayLocked();
   unlockState();
+  if (result == garden::Result::Accepted && config::kAutonomousEnabled) {
+    if (storageReady && startedWall > 0) {
+      const StoredWatering stored{1, startedWall};
+      xSemaphoreTake(storageMutex, portMAX_DELAY);
+      const bool saved = preferences.putBytes("lastWater", &stored, sizeof(stored)) ==
+                         sizeof(stored);
+      xSemaphoreGive(storageMutex);
+      lockState();
+      if (saved) lastWateringUnixMs = startedWall;
+      else autonomousStorageHealthy = false;
+      unlockState();
+    } else {
+      lockState(); autonomousStorageHealthy = false; unlockState();
+    }
+  }
   if (result != garden::Result::Accepted && result != garden::Result::Duplicate) {
     fail(resultStatus(result), garden::resultName(result)); return;
   }
@@ -442,6 +534,34 @@ void stopHandler() {
   sendJson(200, doc);
 }
 
+void autonomyHandler() {
+  JsonDocument input;
+  if (!readBody(input)) return;
+  if (!input["enabled"].is<bool>()) { fail(400, "invalid_request"); return; }
+  if (!config::kAutonomousEnabled) { fail(503, "autonomy_unavailable"); return; }
+  if (!storageReady) { fail(503, "calibration_storage_unavailable"); return; }
+  const bool enabled = input["enabled"].as<bool>();
+  xSemaphoreTake(storageMutex, portMAX_DELAY);
+  const bool saved = preferences.putBool("autonomy", enabled) == 1;
+  xSemaphoreGive(storageMutex);
+  if (!saved) { fail(503, "autonomy_save_failed"); return; }
+  lockState();
+  autonomyRequested = enabled;
+  autonomous.reset(); // Exigir 30 segundos secos apos religar a automacao.
+  if (!enabled && safety.running()) {
+    const garden::Event* event = safety.currentEvent();
+    if (event && event->request.mode == garden::Mode::Automatic) {
+      safety.stop(millis());
+    }
+  }
+  applyRelayLocked();
+  unlockState();
+  JsonDocument doc;
+  addIdentity(doc);
+  doc["enabled"] = enabled;
+  sendJson(200, doc);
+}
+
 void calibrationHandler() {
   JsonDocument input;
   if (!readBody(input)) return;
@@ -460,7 +580,11 @@ void calibrationHandler() {
   if (busy) { fail(409, "busy"); return; }
   if (!storageReady) { fail(503, "calibration_storage_unavailable"); return; }
   const StoredCalibration stored{1, next.dryRaw, next.wetRaw};
-  if (preferences.putBytes("calibration", &stored, sizeof(stored)) != sizeof(stored)) {
+  xSemaphoreTake(storageMutex, portMAX_DELAY);
+  const bool saved = preferences.putBytes("calibration", &stored, sizeof(stored)) ==
+                     sizeof(stored);
+  xSemaphoreGive(storageMutex);
+  if (!saved) {
     fail(503, "calibration_save_failed"); return;
   }
   lockState();
@@ -488,6 +612,7 @@ void registerRoutes() {
   server.on("/api/v1/irrigation", HTTP_POST, irrigationHandler);
   server.on("/api/v1/irrigation", HTTP_GET, eventHandler);
   server.on("/api/v1/irrigation/stop", HTTP_POST, stopHandler);
+  server.on("/api/v1/autonomy", HTTP_POST, autonomyHandler);
   server.onNotFound([] {
     if (server.method() == HTTP_OPTIONS) {
       if (server.header("Origin").isEmpty() || !originAllowed()) { fail(403, "origin_not_allowed"); return; }
@@ -517,7 +642,8 @@ void setup() {
   analogReadResolution(12);
   analogSetPinAttenuation(config::kSoilPin, ADC_11db);
   stateMutex = xSemaphoreCreateMutex();
-  if (!stateMutex) {
+  storageMutex = xSemaphoreCreateMutex();
+  if (!stateMutex || !storageMutex) {
     Serial.println("Falha ao iniciar mutex. Reiniciando sem habilitar a bomba.");
     delay(1000); ESP.restart();
   }
@@ -527,6 +653,16 @@ void setup() {
   snprintf(bootId, sizeof(bootId), "%08lx%08lx%08lx%08lx", static_cast<unsigned long>(esp_random()),
            static_cast<unsigned long>(esp_random()), static_cast<unsigned long>(esp_random()), static_cast<unsigned long>(esp_random()));
   storageReady = preferences.begin("mygarden", false);
+  autonomousStorageHealthy = storageReady;
+  if (storageReady) autonomyRequested = preferences.getBool("autonomy", true);
+  if (storageReady && preferences.getBytesLength("lastWater") > 0) {
+    StoredWatering stored{};
+    if (preferences.getBytesLength("lastWater") == sizeof(stored) &&
+        preferences.getBytes("lastWater", &stored, sizeof(stored)) == sizeof(stored) &&
+        stored.version == 1 && stored.startedUnixMs > 0) {
+      lastWateringUnixMs = stored.startedUnixMs;
+    } else autonomousStorageHealthy = false;
+  }
   if (storageReady && preferences.getBytesLength("calibration") == sizeof(StoredCalibration)) {
     StoredCalibration stored{};
     if (preferences.getBytes("calibration", &stored, sizeof(stored)) == sizeof(stored) && stored.version == 1) {
@@ -542,12 +678,14 @@ void setup() {
   WiFi.setHostname(hostName);
   WiFi.setAutoReconnect(true);
   if (strlen(MYGARDEN_WIFI_SSID)) WiFi.begin(MYGARDEN_WIFI_SSID, MYGARDEN_WIFI_PASSWORD);
-  if (xTaskCreate(safetyTask, "garden-safety", 4096, nullptr, 3, nullptr) != pdPASS) {
+  if (xTaskCreate(safetyTask, "garden-safety", 8192, nullptr, 3, nullptr) != pdPASS) {
     Serial.println("Falha ao iniciar tarefa de seguranca. Reiniciando.");
     delay(1000); ESP.restart();
   }
   Serial.printf("\nMyGarden firmware %s | %s\n", config::kVersion, deviceId);
   Serial.printf("GPIO34: sensor; GPIO26: rele. Atuacao habilitada: %s\n", config::kHardwareEnabled ? "sim, requer arm" : "nao");
+  Serial.printf("Rega autonoma: %s\n", config::kAutonomousEnabled &&
+                autonomousStorageHealthy && autonomyRequested ? "habilitada" : "desabilitada");
   if (!config::kPolarityConfirmed) Serial.println("Polaridade desconhecida: GPIO26 em entrada. Mantenha a fonte da bomba DESLIGADA.");
   if (!config::kCredentialsReady) Serial.println("Configure include/secrets.h: Wi-Fi, token >=32 caracteres e plantId.");
 }

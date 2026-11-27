@@ -15,6 +15,12 @@
 #define MYGARDEN_RELAY_ACTIVE_LEVEL -1
 #define MYGARDEN_PUMP_ENABLED 0
 #define MYGARDEN_AUTOMATIC_ENABLED 0
+// Irrigacao decidida pelo proprio ESP32, sem app aberto. Ativar somente com
+// sensor instalado no solo, agua, mangueira e alimentacao final conferidos.
+#define MYGARDEN_AUTONOMOUS_ENABLED 0
+#define MYGARDEN_AUTONOMOUS_MINIMUM 35
+#define MYGARDEN_AUTONOMOUS_TARGET 65
+#define MYGARDEN_AUTONOMOUS_PULSE_MS 30000
 
 // Origem web exata, opcional, sem barra final, por exemplo http://localhost:5000.
 // Vazio: acesso por navegador bloqueado. Android/cliente nativo nao usa Origin.

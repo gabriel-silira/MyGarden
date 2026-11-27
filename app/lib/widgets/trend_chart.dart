@@ -42,7 +42,7 @@ class TrendChart extends StatelessWidget {
     final chartHeight = MediaQuery.textScalerOf(context).scale(150);
     return Semantics(
       label:
-          '${temperature ? 'Temperatura' : 'Umidade'}, ${usable.length} leituras simuladas. '
+          '${temperature ? 'Temperatura' : 'Umidade'}, ${usable.length} leituras. '
           'De ${values.first.toStringAsFixed(1)} a ${values.last.toStringAsFixed(1)} $unit. '
           'Valores detalhados na lista de leituras.',
       child: Column(

@@ -1,10 +1,16 @@
 # MyGarden — firmware ESP32
 
-Firmware C++ para o protótipo com **um sensor capacitivo de solo e uma bomba**, preparado para a futura integração do aplicativo Flutter pela rede Wi-Fi local. O aplicativo continua em simulação; a conexão ao hardware será feita após montagem e validação em bancada.
+Firmware C++ para o protótipo com **um sensor capacitivo de solo e uma bomba**, integrado ao aplicativo Flutter pela rede Wi-Fi local.
 
-O firmware não foi gravado em uma placa nem testado com água, sensor, relé ou bomba físicos. Compilação e testes de software, quando executados, não confirmam a pinagem do DevKit ou a compatibilidade elétrica dos módulos.
+O sensor no GPIO34 foi calibrado com ADC 3300 (seco) e 1900 (úmido). O módulo BESTEP JQC3F-03VDC-C, com seletor em HIGH, foi testado no GPIO26. Em 27/11/2026, a rega automática foi gravada; o ESP32 registrou um pulso de 8668 ms encerrado ao atingir o alvo e o usuário confirmou que saiu água. Não há sensor de fluxo ou confirmação elétrica dos contatos: essa observação física confirma aquele teste específico.
 
 ## Funções do firmware
+
+### Teste manual sem o app
+
+No Windows, com o ESP32 e o computador na mesma rede, abra `tools/testar_bomba.cmd`. O programa lê o token do `include/secrets.h` local, pede o IP do ESP32 (Enter usa o IP do teste de bancada), uma duração de 1 a 5 segundos e a confirmação `LIGAR`. Comandos manuais continuam limitados a 5 segundos, exigem sensor válido/calibrado e espera de 60 segundos entre pulsos, mas não dependem do descanso autônomo de 15 minutos nem do percentual de umidade. O orçamento combinado de comandos manuais e automáticos é de 120 segundos por hora. O script confirma a conclusão, envia parada/desarmamento e não repete um comando que perdeu resposta.
+
+Use `tools/parar_bomba.cmd` para pedir parada e desarmamento antes do prazo. Se a comunicação falhar ou a bomba não parar, desligue fisicamente a fonte externa de 5 V. A bomba precisa estar submersa e a saída de água direcionada antes do teste. O IP mostrado é o da bancada e pode mudar; digite o novo IP exibido no Monitor quando necessário. Esses comandos não conectam o app; a rega autônoma depende de `MYGARDEN_AUTONOMOUS_ENABLED=1` no firmware gravado.
 
 - **Leitura de umidade:** recebe o sinal do sensor no GPIO34, filtra as amostras e calcula uma porcentagem relativa após a calibração.
 - **Calibração persistente:** salva as referências seca e úmida em NVS, preservando-as ao desligar o ESP32.
@@ -13,9 +19,10 @@ O firmware não foi gravado em uma placa nem testado com água, sensor, relé ou
 - **Parada local:** interrompe o comando por prazo, alvo de umidade, leitura inválida ou antiga, perda de rede, expiração do armamento ou pedido de parada.
 - **Validação dos comandos:** exige autenticação e vínculo à única planta configurada; identifica comandos repetidos para não acionar a bomba novamente.
 - **Consulta de eventos:** informa o estado da execução, a duração observada e o motivo da parada para o futuro histórico do app. Os oito comandos recentes ficam em memória, sem histórico permanente no ESP32.
-- **Irrigação manual ou por intenção automática:** avalia os limites enviados pelo cliente; comandos automáticos exigem habilitação na configuração. Não há irrigação autônoma com o app fechado.
+- **Irrigação autônoma:** quando habilitada, o próprio ESP32 detecta solo seco por 30 segundos, aplica um pulso de até 30 segundos e aguarda pelo menos 15 minutos antes de outro pulso. Funciona sem o app aberto.
+- **Irrigação manual e controle pelo app:** permite pulsos de até 5 segundos, inclusive com solo úmido; oferece parada e liga/desliga da automação local.
 
-A bomba vem desabilitada por padrão. A temperatura é informada como ausente, pois esse circuito não possui sensor de temperatura. O protocolo está preparado para a integração futura; o app ainda funciona em simulação.
+A bomba vem desabilitada no arquivo de exemplo; a instalação real foi configurada e gravada após os testes. A temperatura é informada como ausente, pois esse circuito não possui sensor de temperatura. O app usa leituras reais para a planta vinculada e simulação para as demais.
 
 ## Circuito e escopo
 
@@ -25,10 +32,12 @@ A bomba vem desabilitada por padrão. A temperatura é informada como ausente, p
 | Relé de um canal, IN | GPIO26, saída digital após confirmar o nível ativo |
 | Alimentação do sensor e do módulo relé | Barramento de 3,3 V do DevKit |
 | Referência do sensor e do módulo relé | GND do DevKit |
-| Alimentação do ESP32 | USB independente |
+| Alimentação do ESP32 | Entrada USB do DevKit, com 5 V regulados |
 | Potência da bomba | Fonte externa 5 V / 2 A → COM → NO → bomba |
 
-O negativo da bomba retorna ao negativo da fonte externa. O diodo 1N4007 fica em paralelo com a bomba, com **cátodo/faixa no positivo** e ânodo no negativo. NC fica sem fio. O circuito de controle não recebe os 5 V externos.
+Para usar **uma única fonte de 5 V**, divida sua saída positiva em dois caminhos: um para o COM do relé e outro para um conector USB que alimente o ESP32. O negativo da fonte vai ao negativo da bomba e ao retorno do conector USB. Assim, o ESP32 recebe 5 V pela própria entrada USB e fornece 3,3 V ao barramento de controle. Não ligue 5 V ao pino 3V3. Confira o tipo de conector USB e a polaridade antes de energizar; não alimente o mesmo USB simultaneamente pelo computador e pela fonte. A capacidade de 2 A precisa suportar também a partida da bomba e o consumo do ESP32.
+
+O negativo da bomba retorna ao negativo da fonte externa. O diodo 1N4007 fica em paralelo com a bomba, com **cátodo/faixa no positivo** e ânodo no negativo. NC fica sem fio.
 
 `esp32dev` é o alvo genérico de compilação. **ESP32-WROOM-32 identifica o módulo, não a posição dos pinos de um DevKit específico.** Confira a serigrafia de GPIO34, GPIO26, 3V3 e GND na placa real. O relé precisa aceitar alimentação VCC de 3,3 V, além de lógica de entrada de 3,3 V.
 
@@ -62,6 +71,9 @@ Copie `include/secrets.example.h` para `include/secrets.h`. Configure as macros 
 | `MYGARDEN_RELAY_ACTIVE_LEVEL` | `-1` até confirmar; depois `0` para ativo em LOW ou `1` para ativo em HIGH |
 | `MYGARDEN_PUMP_ENABLED` | `0` inicialmente; `1` apenas no comissionamento da bomba |
 | `MYGARDEN_AUTOMATIC_ENABLED` | `0` inicialmente; liberação explícita de intenções automáticas do app |
+| `MYGARDEN_AUTONOMOUS_ENABLED` | `1` habilita a rega decidida pelo ESP32, sem app aberto; manter `0` até concluir a montagem |
+| `MYGARDEN_AUTONOMOUS_MINIMUM`, `MYGARDEN_AUTONOMOUS_TARGET` | Limites percentuais de início e parada, inicialmente 35/65; ajustar à planta e à calibração |
+| `MYGARDEN_AUTONOMOUS_PULSE_MS` | Duração máxima de cada pulso autônomo, inicialmente 30000 ms |
 | `MYGARDEN_WEB_ORIGIN` | Origem web exata autorizada, opcional; não usar `*` |
 
 Não publique `secrets.h`, senha de Wi-Fi ou token. Não coloque token em URL ou parâmetros de consulta.
@@ -74,7 +86,7 @@ O ESP32 atua como estação Wi-Fi (STA); não cria ponto de acesso aberto. Todos
 
 ## Compilar
 
-O ambiente fixa `platformio/espressif32@8.0.0`, framework Arduino, placa `esp32dev` e `ArduinoJson@7.4.2` em `platformio.ini`. **Compilação confirmada em 20/11/2026**, com Arduino-ESP32 3.3.12 e configuração padrão sem credenciais/acionamento. O PlatformIO concluiu com `SUCCESS`: RAM estática de 51.244 bytes (15,6%) e programa de 981.758 bytes (74,9% da partição disponível). Os números não incluem o consumo dinâmico durante operação.
+O ambiente fixa `platformio/espressif32@8.0.0`, framework Arduino, placa `esp32dev` e `ArduinoJson@7.4.2` em `platformio.ini`. **Compilação da versão 0.2.2 confirmada em 27/11/2026** com Arduino-ESP32 3.3.12: PlatformIO `SUCCESS`, RAM estática de 52.276 bytes (16,0%) e programa de 1.014.929 bytes (77,4% da partição disponível). Os números não incluem o consumo dinâmico durante operação.
 
 Com PlatformIO instalado, execute dentro de `firmware/`:
 
@@ -101,44 +113,31 @@ python tools/test_host.py
 
 Se o compilador não estiver no PATH ou nos locais reconhecidos pelo script, configure `MYGARDEN_CXX` com o caminho para seu executável. O script compila com C++11, `-Wall -Wextra -Werror -pedantic` e grava o executável em `build/host/`.
 
-Resultado confirmado: **271 verificações da política C++11 passaram no computador**. São testes da calibração, estados, intertravamentos, prazos, limites e repetição de comandos; não executam `src/main.cpp`, Wi-Fi, HTTP, NVS ou GPIO de um ESP32. A compilação embarcada foi verificada separadamente; os testes físicos continuam pendentes.
+Resultado confirmado: **429 verificações da política C++11 passaram no computador**. São testes da calibração, estados, intertravamentos, prazos, limites, repetição de comandos e regra de rega autônoma; não executam `src/main.cpp`, Wi-Fi, HTTP, NVS ou GPIO de um ESP32. A rega automática foi validada fisicamente uma vez; o modo manual com solo úmido ainda depende de teste pelo app atualizado.
 
-## Primeira montagem e gravação — etapa futura
+## Ativar a rega autônoma
 
-Nenhum comando de gravação abaixo foi executado como parte da preparação do código.
+O relé HIGH, a calibração seca/úmida e a saída real de água foram confirmados em testes anteriores. Para operar sem computador, primeiro alimente o ESP32 pela sua entrada USB com um ramo da fonte de 5 V, além do ramo que já vai ao COM do relé. Faça a ligação com a fonte desligada e confira polaridade, corrente e repouso do relé antes de religar.
 
-1. **Desligue a fonte de 5 V da bomba.** Confira as 13 ligações, polaridade do diodo, continuidade dos barramentos e pinagem real. Confirme VCC de 3,3 V do relé e a capacidade do regulador do DevKit para sensor e módulo.
-2. Com a potência ainda desligada, determine o nível ativo de IN pela documentação e teste do módulo. Ajuste `MYGARDEN_RELAY_ACTIVE_LEVEL`; mantenha `MYGARDEN_PUMP_ENABLED=0` e `MYGARDEN_AUTOMATIC_ENABLED=0`.
-3. Conecte o ESP32 por USB e confirme placa/porta. Somente então grave e abra o serial:
+Depois de deixar a bomba submersa, a mangueira direcionada e o sensor no solo, ajuste `MYGARDEN_AUTONOMOUS_ENABLED=1` em `include/secrets.h` e grave o firmware. Ele exige calibração salva, leitura válida abaixo de `MYGARDEN_AUTONOMOUS_MINIMUM` durante 30 segundos e horário obtido pela rede antes do primeiro pulso. Cada pulso dura até `MYGARDEN_AUTONOMOUS_PULSE_MS` e o início do último é gravado antes de ligar a bomba; o intervalo mínimo de 15 minutos continua valendo após reiniciar o ESP32. Umidade acima do alvo, sensor inválido ou parada explícita interrompem o pulso. A perda do Wi-Fi durante um pulso autônomo não impede o limite local de duração. O app pode ativar ou desativar a automação por `POST /api/v1/autonomy`; a escolha fica salva no ESP32.
 
-   ```bash
-   pio run --target upload
-   pio device monitor --baud 115200
-   ```
-
-4. Descubra o IP no serial. Na mesma rede, consulte `GET /api/v1/status` e `GET /api/v1/reading`, com token. Confirme identidade, `bootId`, calibração e ausência de acionamento.
-5. **Meça a calibração do sensor real.** Observe o ADC bruto numa referência seca (`dryRaw`) e numa referência úmida (`wetRaw`) consistente com o uso pretendido. Não molhe a eletrônica da sonda. Não copie valores de outro sensor. Envie `PUT /api/v1/calibration` com as medidas, `bootId` atual e `plantId`. A amplitude absoluta deve ser de pelo menos 200 contagens, no ADC de 12 bits. A configuração é salva em NVS.
-6. A porcentagem é relativa a essas referências, não uma medição certificada de teor volumétrico de água. Os limites demonstrativos 35%/65% do app não são recomendações agronômicas.
-7. Após confirmar repouso/reset, corrente de partida da bomba, contatos DC e diodo, altere `MYGARDEN_PUMP_ENABLED=1` e grave novamente. O reset muda `bootId` e desfaz o armamento; a calibração válida permanece salva.
-8. Prepare bomba e reservatório conforme o fabricante e ligue a fonte. Leia status, arme explicitamente com `POST /api/v1/arm` e solicite **um pulso curto supervisionado**, na faixa de 100–5000 ms. Consulte o resultado pela mesma `sequence` até concluir. Verifique também a parada explícita. Há intervalo de 60 segundos entre ciclos.
-9. Verifique desconexão de rede, reinicialização, leitura inválida e expiração com o circuito supervisionado. Uma resposta HTTP não comprova o funcionamento hidráulico.
-10. Faça a [integração do app](INTEGRACAO_APP.md). Só depois decida sobre intenções automáticas, com limites definidos para a planta e montagem reais.
+Os valores iniciais 35%/65% são demonstrativos e precisam corresponder à planta e ao solo reais. Sem relógio sincronizado após uma partida fria, ou se a gravação do último acionamento na memória falhar, a rega autônoma permanece bloqueada. `GET /api/v1/status` mostra `capabilities.autonomousIrrigation`; o app exibe e pode alterar esse estado.
 
 ## Controle e limites
 
 - Bomba desabilitada inicialmente; nível ativo do relé não presumido.
-- Armamento explícito por cinco minutos; reiniciar não restaura armamento.
+- Comando manual exige armamento explícito por cinco minutos; o controle autônomo arma localmente apenas após cumprir as condições acima.
 - Uma planta fixa; comandos de outra planta ou de `bootId` antigo são rejeitados.
-- Pulso de 100–5000 ms, sem funcionamento indefinido.
+- Pulso manual de 100–5000 ms; pulso automático de 100–30000 ms, sem funcionamento indefinido.
 - Parada por tarefa independente do HTTP, com ciclo nominal de 10 ms.
-- Parada em perda de rede, expiração, sensor inválido ou desatualizado por mais de três segundos, alvo ou fim do tempo.
-- Intervalo de 60 segundos após cada ciclo; limite de 30 segundos acumulados em janela móvel de uma hora.
+- Parada em sensor inválido ou desatualizado por mais de três segundos, alvo ou fim do tempo. Comandos manuais também param em perda de rede; um pulso autônomo já iniciado termina pelo controle local.
+- Intervalo de 60 segundos após cada ciclo; limite combinado de 120 segundos acumulados em janela móvel de uma hora. A rega autônoma também exige 15 minutos desde o início da última rega.
 - Parada explícita desarma. O evento registra a duração observada pelo controle em milissegundos, que pode ser menor que o pedido por interrupção antecipada. O ciclo de 10 ms é nominal, não uma garantia de tempo real: agendamento ou falha do sistema pode atrasar a parada.
-- `automatic` avalia uma intenção enviada pelo app; **não há irrigação autônoma com o app fechado**.
+- `automatic` na API avalia uma intenção do cliente; com `MYGARDEN_AUTONOMOUS_ENABLED=1`, o ESP32 também decide iniciar pulsos sem o app aberto.
 
 Não há sensor de fluxo, nível do reservatório ou realimentação do relé: o evento confirma o comando elétrico, não água entregue. Uma leitura analógica plausível não comprova sonda íntegra ou bem posicionada. Entrada flutuante, contato colado e falhas elétricas não são resolvidos por limites de software.
 
-Calibração é persistente; cache de eventos, sequências, armamento, intervalo e orçamento de tempo ficam em RAM e são reiniciados com o ESP32. O limite de uma hora não é preservado entre reinicializações. Não use reset como maneira de contornar descanso ou limite da bomba.
+Calibração e início da última rega são persistentes; cache de eventos, sequências, armamento, intervalo curto e orçamento de tempo ficam em RAM e são reiniciados com o ESP32. O descanso autônomo de 15 minutos é preservado; o limite de uma hora não é. Não use reset como maneira de contornar os limites da bomba.
 
 Veja [API.md](API.md) para autenticação, sequências, respostas e limitações de horário.
 

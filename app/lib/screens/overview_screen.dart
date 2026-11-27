@@ -183,8 +183,13 @@ class _WateringCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final prefs = controller.selectedPlant!.irrigation;
-    final automatic = prefs.mode == IrrigationMode.automatic;
-    final event = controller.events.firstOrNull;
+    final automatic = controller.physicalPlant
+        ? controller.device.snapshot?.autonomous == true
+        : prefs.mode == IrrigationMode.automatic;
+    final event = controller.events
+        .where((e) => e.source == (controller.physicalPlant
+            ? DataSource.device : DataSource.simulated))
+        .firstOrNull;
     return Surface(
       child: Column(
         children: [
@@ -206,18 +211,29 @@ class _WateringCard extends StatelessWidget {
                     ),
                     Text(
                       controller.pump == PumpState.running
-                          ? 'Simulando ciclo…'
+                          ? controller.physicalPlant
+                                ? 'Bomba ligada…'
+                                : 'Simulando ciclo…'
+                          : controller.physicalPlant
+                          ? 'ESP32 • rega automática local'
                           : 'Modo ${automatic ? 'automático' : 'manual'}',
                     ),
                   ],
                 ),
               ),
               Semantics(
-                label: 'Modo automático simulado',
+                label: controller.physicalPlant
+                    ? 'Automação configurada no ESP32'
+                    : 'Modo automático simulado',
                 child: Switch(
                   value: automatic,
-                  onChanged: controller.busy
+                  onChanged: controller.busy ||
+                          (controller.physicalPlant &&
+                              (controller.device.error != null ||
+                                  controller.device.snapshot?.autonomyConfigurable != true))
                       ? null
+                      : controller.physicalPlant
+                      ? controller.device.setAutonomy
                       : (value) => controller.updateIrrigation(
                           IrrigationPreferences(
                             minimum: prefs.minimum,

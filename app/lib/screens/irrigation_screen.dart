@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../domain/models.dart';
 import '../state/garden_controller.dart';
 import '../widgets/garden_widgets.dart';
+import '../widgets/device_panel.dart';
 
 class IrrigationScreen extends StatelessWidget {
   const IrrigationScreen({
@@ -13,109 +14,135 @@ class IrrigationScreen extends StatelessWidget {
   final GardenController controller;
   final VoidCallback onAdd;
   @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      const SectionTitle(
-        'Irrigação',
-        subtitle: 'Você escolhe como cuidar. Nós ajudamos a acompanhar.',
-      ),
-      const Notice(
-        'Modo de simulação. Nenhum comando é enviado a uma bomba física.',
-      ),
-      const SizedBox(height: 20),
-      if (controller.selectedPlant == null)
-        EmptyGarden(onAdd: onAdd)
-      else ...[
-        PlantSelector(controller: controller),
-        Surface(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Icon(
-                    controller.pump == PumpState.running
-                        ? Icons.water_drop
-                        : Icons.water_drop_outlined,
-                    size: 32,
-                    color: Theme.of(context).colorScheme.primary,
-                  ),
-                  const SizedBox(width: 14),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          controller.pump == PumpState.running
-                              ? 'Simulando irrigação…'
-                              : 'Bomba simulada em repouso',
-                          style: Theme.of(context).textTheme.titleLarge,
-                        ),
-                        const Text('Controlador físico não conectado'),
-                      ],
+  Widget build(BuildContext context) {
+    if (controller.physicalPlant) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const SectionTitle(
+            'Irrigação',
+            subtitle: 'Controle da bomba ligada ao ESP32.',
+          ),
+          const SizedBox(height: 16),
+          DevicePanel(controller: controller, controls: true),
+          const SizedBox(height: 20),
+          Text(
+            'Irrigações registradas',
+            style: Theme.of(context).textTheme.titleLarge,
+          ),
+          EventList(
+            events: controller.events
+                .where((event) => event.source == DataSource.device)
+                .take(8)
+                .toList(),
+          ),
+        ],
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SectionTitle(
+          'Irrigação',
+          subtitle: 'Você escolhe como cuidar. Nós ajudamos a acompanhar.',
+        ),
+        const Notice(
+          'Modo de simulação. Nenhum comando é enviado a uma bomba física.',
+        ),
+        const SizedBox(height: 20),
+        if (controller.selectedPlant == null)
+          EmptyGarden(onAdd: onAdd)
+        else ...[
+          PlantSelector(controller: controller),
+          Surface(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      controller.pump == PumpState.running
+                          ? Icons.water_drop
+                          : Icons.water_drop_outlined,
+                      size: 32,
+                      color: Theme.of(context).colorScheme.primary,
                     ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            controller.pump == PumpState.running
+                                ? 'Simulando irrigação…'
+                                : 'Bomba simulada em repouso',
+                            style: Theme.of(context).textTheme.titleLarge,
+                          ),
+                          const Text('Controlador físico não conectado'),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 24),
+                IrrigationControls(controller: controller),
+                const SizedBox(height: 24),
+                if (controller.selectedPlant!.irrigation.mode ==
+                    IrrigationMode.manual)
+                  FilledButton.icon(
+                    onPressed: controller.canIrrigate
+                        ? () async {
+                            final ok = await controller.irrigate();
+                            if (context.mounted && ok) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text(
+                                    'Irrigação simulada concluída. Nenhum hardware foi acionado.',
+                                  ),
+                                ),
+                              );
+                            }
+                          }
+                        : null,
+                    icon: const Icon(Icons.water_drop_outlined),
+                    label: Text(
+                      controller.pump == PumpState.running
+                          ? 'Simulando…'
+                          : 'Simular irrigação',
+                    ),
+                  )
+                else ...[
+                  const Text(
+                    'Ao atualizar, uma leitura abaixo do limite inicia um ciclo simulado até o alvo. '
+                    'Não há automação em segundo plano.',
+                  ),
+                  const SizedBox(height: 16),
+                  FilledButton.icon(
+                    onPressed: controller.busy ? null : controller.refresh,
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('Atualizar e avaliar'),
                   ),
                 ],
-              ),
-              const SizedBox(height: 24),
-              IrrigationControls(controller: controller),
-              const SizedBox(height: 24),
-              if (controller.selectedPlant!.irrigation.mode ==
-                  IrrigationMode.manual)
-                FilledButton.icon(
-                  onPressed: controller.canIrrigate
-                      ? () async {
-                          final ok = await controller.irrigate();
-                          if (context.mounted && ok) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                content: Text(
-                                  'Irrigação simulada concluída. Nenhum hardware foi acionado.',
-                                ),
-                              ),
-                            );
-                          }
-                        }
-                      : null,
-                  icon: const Icon(Icons.water_drop_outlined),
-                  label: Text(
-                    controller.pump == PumpState.running
-                        ? 'Simulando…'
-                        : 'Simular irrigação',
+                if (!controller.canIrrigate && !controller.busy)
+                  const Padding(
+                    padding: EdgeInsets.only(top: 12),
+                    child: Text(
+                      'É necessária uma leitura disponível e conexão com o simulador. Verifique Monitoramento.',
+                    ),
                   ),
-                )
-              else ...[
-                const Text(
-                  'Ao atualizar, uma leitura abaixo do limite inicia um ciclo simulado até o alvo. '
-                  'Não há automação em segundo plano.',
-                ),
-                const SizedBox(height: 16),
-                FilledButton.icon(
-                  onPressed: controller.busy ? null : controller.refresh,
-                  icon: const Icon(Icons.refresh),
-                  label: const Text('Atualizar e avaliar'),
-                ),
               ],
-              if (!controller.canIrrigate && !controller.busy)
-                const Padding(
-                  padding: EdgeInsets.only(top: 12),
-                  child: Text(
-                    'É necessária uma leitura disponível e conexão com o simulador. Verifique Monitoramento.',
-                  ),
-                ),
-            ],
+            ),
           ),
-        ),
-        const SizedBox(height: 28),
-        Text(
-          'Últimas irrigações',
-          style: Theme.of(context).textTheme.titleLarge,
-        ),
-        EventList(events: controller.events.take(8).toList()),
+          const SizedBox(height: 28),
+          Text(
+            'Últimas irrigações',
+            style: Theme.of(context).textTheme.titleLarge,
+          ),
+          EventList(events: controller.events.take(8).toList()),
+        ],
       ],
-    ],
-  );
+    );
+  }
 }
 
 class IrrigationControls extends StatefulWidget {

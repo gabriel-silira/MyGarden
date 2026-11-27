@@ -146,9 +146,10 @@ void deadlineTargetAndStopTests() {
   CHECK(deadline.currentEvent()->actualDurationMs == 2000);
   CHECK(deadline.budgetUsedMs(2100) == 2000);
 
-  SafetyController target(true);
+  SafetyController target(true, true);
   ready(target);
-  CHECK(target.start(request(), 0, true) == Result::Accepted);
+  CHECK(target.start(request(1, 2000, Mode::Automatic), 0, true) ==
+        Result::Accepted);
   target.setSample(sample(450, 65));
   target.tick(450, true);
   CHECK(!target.running());
@@ -245,6 +246,21 @@ void faultTests() {
 }
 
 void automaticAndCooldownTests() {
+  SafetyController longPulse(true, true);
+  ready(longPulse);
+  CHECK(longPulse.start(request(1, 30000), 0, true) == Result::InvalidRequest);
+  CHECK(longPulse.start(request(1, 30001, Mode::Automatic), 0, true) ==
+        Result::InvalidRequest);
+  CHECK(longPulse.start(request(1, 30000, Mode::Automatic), 0, true) ==
+        Result::Accepted);
+  longPulse.setSample(sample(29999));
+  longPulse.tick(29999, true);
+  CHECK(longPulse.running());
+  longPulse.setSample(sample(30000));
+  longPulse.tick(30000, true);
+  CHECK(!longPulse.running());
+  CHECK(longPulse.currentEvent()->actualDurationMs == 30000);
+
   SafetyController disabled(true);
   ready(disabled);
   CHECK(disabled.start(request(1, 2000, Mode::Automatic), 0, true) ==
@@ -257,16 +273,33 @@ void automaticAndCooldownTests() {
   CHECK(automatic.start(request(1, 2000, Mode::Automatic), 0, true) ==
         Result::NotDry);
   automatic.setSample(sample(0, 65));
-  CHECK(automatic.start(request(), 0, true) == Result::TargetReached);
-  automatic.setSample(sample(0, 20));
   CHECK(automatic.start(request(1, 2000, Mode::Automatic), 0, true) ==
+        Result::TargetReached);
+  CHECK(automatic.start(request(), 0, true) == Result::Accepted);
+  automatic.stop(0);
+  automatic.disarm(0);
+  ready(automatic, 60000);
+  automatic.setSample(sample(60000, 100));
+  CHECK(automatic.start(request(2, 5000), 60000, true) == Result::Accepted);
+  automatic.setSample(sample(61000, 100));
+  automatic.tick(61000, true);
+  CHECK(automatic.running());
+  automatic.stop(61000);
+  // Continue the automatic threshold test with a fresh controller below.
+  SafetyController threshold(true, true);
+  ready(threshold);
+  threshold.setSample(sample(0, 65));
+  CHECK(threshold.start(request(1, 2000, Mode::Automatic), 0, true) ==
+        Result::TargetReached);
+  threshold.setSample(sample(0, 20));
+  CHECK(threshold.start(request(1, 2000, Mode::Automatic), 0, true) ==
         Result::Accepted);
-  automatic.tick(2000, true);
-  automatic.setSample(sample(61999));
-  CHECK(automatic.cooldownRemainingMs(61999) == 1);
-  CHECK(automatic.start(request(2), 61999, true) == Result::Cooldown);
-  automatic.setSample(sample(62000));
-  CHECK(automatic.start(request(2), 62000, true) == Result::Accepted);
+  threshold.tick(2000, true);
+  threshold.setSample(sample(61999));
+  CHECK(threshold.cooldownRemainingMs(61999) == 1);
+  CHECK(threshold.start(request(2), 61999, true) == Result::Cooldown);
+  threshold.setSample(sample(62000));
+  CHECK(threshold.start(request(2), 62000, true) == Result::Accepted);
 }
 
 void replayAndHistoryTests() {
@@ -310,22 +343,22 @@ void replayAndHistoryTests() {
 void budgetTests() {
   SafetyController controller(true);
   uint32_t now = 0;
-  for (uint32_t sequence = 1; sequence <= 6; ++sequence) {
+  for (uint32_t sequence = 1; sequence <= 24; ++sequence) {
     completedPulse(controller, sequence, now, 5000);
     now += 65000;
   }
   ready(controller, now);
-  CHECK(controller.budgetUsedMs(now) == 30000);
-  CHECK(controller.start(request(7, 100), now, true) == Result::BudgetExceeded);
+  CHECK(controller.budgetUsedMs(now) == 120000);
+  CHECK(controller.start(request(25, 100), now, true) == Result::BudgetExceeded);
   CHECK(!controller.running());
   // Only the oldest pulse expires at this boundary. Conservative charging of
   // entire pulses still protects the next reservation.
   ready(controller, 3605000);
-  CHECK(controller.budgetUsedMs(3605000) == 25000);
-  CHECK(controller.start(request(7, 5000), 3605000, true) == Result::Accepted);
+  CHECK(controller.budgetUsedMs(3605000) == 115000);
+  CHECK(controller.start(request(25, 5000), 3605000, true) == Result::Accepted);
   controller.setSample(sample(3610000));
   controller.tick(3610000, true);
-  CHECK(controller.budgetUsedMs(3610000) == 30000);
+  CHECK(controller.budgetUsedMs(3610000) == 120000);
 }
 
 void wraparoundTests() {
@@ -355,6 +388,38 @@ void wraparoundTests() {
   CHECK(!lease.armed());
   CHECK(lease.armRemainingMs(armAt + kArmLeaseMs) == 0);
 }
+
+void autonomousPolicyTests() {
+  AutonomousPolicy policy;
+  CHECK(!policy.ready(30000, 1700000000000LL, 0));
+  policy.observe(sample(0, 20), 0, 35);
+  CHECK(!policy.ready(29999, 1700000000000LL, 0));
+  CHECK(!policy.ready(30000, 0, 0)); // Sem relogio, nao inicia apos reset.
+  CHECK(policy.ready(30000, 1700000000000LL, 0));
+  policy.reset();
+  CHECK(!policy.ready(30000, 1700000000000LL, 0));
+  policy.observe(sample(30001, 20), 30001, 35);
+  CHECK(!policy.ready(59999, 1700000000000LL, 0));
+  CHECK(policy.ready(60001, 1700000000000LL, 0));
+  CHECK(!policy.ready(60001, 1700000000000LL, 1699999999999LL));
+  CHECK(!policy.ready(60001, 1700000899999LL, 1700000000000LL));
+  CHECK(policy.ready(60001, 1700000900000LL, 1700000000000LL));
+  policy.observe(sample(61000, 80), 61000, 35);
+  CHECK(!policy.ready(62000, 1700001000000LL, 0));
+  policy.observe(sample(63000, 20), 63000, 35);
+  CHECK(!policy.ready(92999, 1700001000000LL, 0));
+  CHECK(policy.ready(93000, 1700001000000LL, 0));
+  SensorSample bad = sample(94000, 20);
+  bad.valid = false;
+  policy.observe(bad, 94000, 35);
+  CHECK(!policy.ready(130000, 1700001000000LL, 0));
+  policy.observe(sample(0, 20), 0, 35);
+  CHECK(!policy.ready(30000, 1700001000000LL, 1700002000000LL));
+  AutonomousPolicy wrap;
+  const uint32_t start = UINT32_MAX - 1000;
+  wrap.observe(sample(start, 20), start, 35);
+  CHECK(wrap.ready(start + 30000, 1700001000000LL, 0));
+}
 }  // namespace
 
 int main() {
@@ -366,6 +431,7 @@ int main() {
   replayAndHistoryTests();
   budgetTests();
   wraparoundTests();
+  autonomousPolicyTests();
   std::cout << "GardenSafety: " << checks << " checks passed.\n";
   return 0;
 }

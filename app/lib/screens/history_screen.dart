@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../domain/models.dart';
+
 import '../state/garden_controller.dart';
 import '../widgets/garden_widgets.dart';
 import '../widgets/trend_chart.dart';
@@ -142,8 +144,8 @@ class _HistoryScreenState extends State<HistoryScreen> {
           ),
           const SizedBox(height: 20),
           const Notice(
-            'Dados simulados, salvos neste dispositivo mesmo após fechar o app. '
-            'As leituras demonstrativas iniciais não são recriadas ao reabrir.',
+            'Dados salvos neste aparelho. Cada registro identifica se veio '
+            'do ESP32 ou do simulador.',
           ),
           const SizedBox(height: 20),
           Surface(
@@ -196,7 +198,9 @@ class _HistoryScreenState extends State<HistoryScreen> {
                       title: Text(
                         '${r.moisture.round()}% de umidade${controller.temperatureEnabled && r.temperature != null ? ' • ${r.temperature!.toStringAsFixed(1)} °C' : ''}',
                       ),
-                      subtitle: Text('${dateLabel(r.timestamp)} • simulado'),
+                      subtitle: Text(
+                        '${dateLabel(r.timestamp)} • ${r.source == DataSource.device ? 'ESP32' : 'simulado'}',
+                      ),
                     ),
                     const Divider(height: 1),
                   ],

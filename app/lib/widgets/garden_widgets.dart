@@ -199,152 +199,173 @@ class PlantSelector extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
-    final selected = controller.selectedPlant;
     return Padding(
       padding: const EdgeInsets.only(bottom: 16),
       child: Align(
         alignment: Alignment.centerLeft,
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 280),
-          child: LayoutBuilder(
-            builder: (context, constraints) => Material(
-              type: MaterialType.transparency,
-              child: PopupMenuButton<String>(
-                key: const ValueKey('plant-selector'),
-                tooltip: '',
-                enabled: !controller.busy && controller.plants.isNotEmpty,
-                position: PopupMenuPosition.under,
-                offset: const Offset(0, 8),
-                constraints: BoxConstraints(
-                  minWidth: constraints.maxWidth,
-                  maxWidth: constraints.maxWidth,
-                  maxHeight: 320,
-                ),
-                color: colors.surfaceContainerLow,
-                surfaceTintColor: Colors.transparent,
-                elevation: 6,
-                shadowColor: Colors.black.withValues(alpha: 0.22),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(16),
-                ),
-                borderRadius: BorderRadius.circular(14),
-                menuPadding: const EdgeInsets.all(8),
-                onSelected: controller.selectPlant,
-                itemBuilder: (_) => controller.plants.map((plant) {
-                  final active = plant.id == controller.selectedId;
-                  return PopupMenuItem<String>(
-                    value: plant.id,
-                    height: 48,
-                    padding: EdgeInsets.zero,
-                    child: Semantics(
-                      selected: active,
-                      child: Container(
-                        constraints: const BoxConstraints(minHeight: 48),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 10,
-                        ),
-                        decoration: BoxDecoration(
-                          color: active
-                              ? colors.primary.withValues(alpha: 0.10)
-                              : null,
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: Row(
-                          children: [
-                            ExcludeSemantics(
-                              child: PlantIconImage(icon: plant.icon, size: 24),
-                            ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Text(
-                                plant.name,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.bodyMedium!.copyWith(
-                                  color: active
-                                      ? colors.primary
-                                      : colors.onSurface,
-                                  fontWeight: active
-                                      ? FontWeight.w600
-                                      : FontWeight.w400,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 10),
-                            SizedBox(
-                              width: 18,
-                              child: active
-                                  ? Icon(
-                                      Icons.check_rounded,
-                                      size: 18,
-                                      color: colors.primary,
-                                    )
-                                  : null,
-                            ),
-                          ],
-                        ),
+          child: PlantPicker(
+            key: const ValueKey('plant-selector'),
+            label: 'Planta acompanhada',
+            plants: controller.plants,
+            selected: controller.selectedPlant,
+            enabled: !controller.busy,
+            onSelected: controller.selectPlant,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class PlantPicker extends StatelessWidget {
+  const PlantPicker({
+    super.key,
+    required this.label,
+    required this.plants,
+    required this.selected,
+    required this.enabled,
+    required this.onSelected,
+  });
+
+  final String label;
+  final List<Plant> plants;
+  final Plant? selected;
+  final bool enabled;
+  final ValueChanged<String> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return LayoutBuilder(
+      builder: (context, constraints) => Material(
+        type: MaterialType.transparency,
+        child: PopupMenuButton<String>(
+          tooltip: '',
+          enabled: enabled && plants.isNotEmpty,
+          position: PopupMenuPosition.under,
+          offset: const Offset(0, 8),
+          constraints: BoxConstraints(
+            minWidth: constraints.maxWidth,
+            maxWidth: constraints.maxWidth,
+            maxHeight: 320,
+          ),
+          color: colors.surfaceContainerLow,
+          surfaceTintColor: Colors.transparent,
+          elevation: 6,
+          shadowColor: Colors.black.withValues(alpha: 0.22),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+          ),
+          borderRadius: BorderRadius.circular(14),
+          menuPadding: const EdgeInsets.all(8),
+          onSelected: onSelected,
+          itemBuilder: (_) => plants.map((plant) {
+            final active = plant.id == selected?.id;
+            return PopupMenuItem<String>(
+              value: plant.id,
+              height: 48,
+              padding: EdgeInsets.zero,
+              child: Semantics(
+                selected: active,
+                child: Container(
+                  constraints: const BoxConstraints(minHeight: 48),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    color: active
+                        ? colors.primary.withValues(alpha: 0.10)
+                        : null,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Row(
+                    children: [
+                      ExcludeSemantics(
+                        child: PlantIconImage(icon: plant.icon, size: 24),
                       ),
-                    ),
-                  );
-                }).toList(),
-                child: Semantics(
-                  label:
-                      'Planta acompanhada: ${selected?.name ?? 'Nenhuma planta'}',
-                  excludeSemantics: true,
-                  child: Ink(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 12,
-                    ),
-                    decoration: BoxDecoration(
-                      color: colors.surfaceContainerLow,
-                      border: Border.all(color: colors.outlineVariant),
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                    child: Row(
-                      children: [
-                        PlantIconImage(
-                          icon: selected?.icon ?? PlantIcon.mint,
-                          size: 28,
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                'Planta acompanhada',
-                                style: theme.textTheme.labelSmall!.copyWith(
-                                  color: colors.onSurfaceVariant,
-                                ),
-                              ),
-                              const SizedBox(height: 3),
-                              Text(
-                                selected?.name ?? 'Selecionar planta',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.bodyMedium!.copyWith(
-                                  color: colors.onSurface,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ],
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          plant.name,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodyMedium!.copyWith(
+                            color: active ? colors.primary : colors.onSurface,
+                            fontWeight: active
+                                ? FontWeight.w600
+                                : FontWeight.w400,
                           ),
                         ),
-                        const SizedBox(width: 12),
-                        Icon(
-                          Icons.expand_more_rounded,
-                          size: 20,
-                          color: colors.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: 10),
+                      SizedBox(
+                        width: 18,
+                        child: active
+                            ? Icon(
+                                Icons.check_rounded,
+                                size: 18,
+                                color: colors.primary,
+                              )
+                            : null,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          }).toList(),
+          child: Semantics(
+            label: '$label: ${selected?.name ?? 'Nenhuma planta'}',
+            excludeSemantics: true,
+            child: Ink(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              decoration: BoxDecoration(
+                color: colors.surfaceContainerLow,
+                border: Border.all(color: colors.outlineVariant),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Row(
+                children: [
+                  PlantIconImage(
+                    icon: selected?.icon ?? PlantIcon.mint,
+                    size: 28,
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          label,
+                          style: theme.textTheme.labelSmall!.copyWith(
+                            color: colors.onSurfaceVariant,
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          selected?.name ?? 'Selecionar planta',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodyMedium!.copyWith(
+                            color: colors.onSurface,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
                       ],
                     ),
                   ),
-                ),
+                  const SizedBox(width: 12),
+                  Icon(
+                    Icons.expand_more_rounded,
+                    size: 20,
+                    color: colors.onSurfaceVariant,
+                  ),
+                ],
               ),
             ),
           ),
@@ -449,7 +470,7 @@ class ReadingSummary extends StatelessWidget {
           Padding(
             padding: const EdgeInsets.only(top: 10),
             child: Text(
-              '${controller.error == null ? 'Última leitura' : 'Último valor conhecido'}: ${clockLabel(r.timestamp)} • simulação',
+              '${controller.error == null ? 'Última leitura' : 'Último valor conhecido'}: ${clockLabel(r.timestamp)} • ${r.source == DataSource.device ? 'ESP32' : 'simulação'}',
               style: Theme.of(context).textTheme.bodySmall,
             ),
           ),
@@ -503,9 +524,7 @@ class EventList extends StatelessWidget {
     if (events.isEmpty) {
       return const Padding(
         padding: EdgeInsets.symmetric(vertical: 24),
-        child: Text(
-          'Nenhuma irrigação neste período. Os eventos aparecerão após uma simulação.',
-        ),
+        child: Text('Nenhuma irrigação registrada neste período.'),
       );
     }
     return Column(
@@ -518,10 +537,10 @@ class EventList extends StatelessWidget {
                 color: Theme.of(context).colorScheme.primary,
               ),
               title: Text(
-                'Irrigação ${e.mode == IrrigationMode.manual ? 'manual' : 'automática'} simulada',
+                'Irrigação ${e.mode == IrrigationMode.manual ? 'manual' : 'automática'} ${e.source == DataSource.device ? '• ESP32' : 'simulada'}',
               ),
               subtitle: Text(
-                '${dateLabel(e.timestamp)} • ${e.duration.inSeconds}s • nenhum hardware acionado',
+                '${dateLabel(e.timestamp)} • ${e.duration.inSeconds}s • ${e.source == DataSource.device ? 'comando registrado pelo ESP32' : 'nenhum hardware acionado'}',
               ),
             ),
           )

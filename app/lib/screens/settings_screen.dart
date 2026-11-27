@@ -1,12 +1,14 @@
 import 'package:flutter/material.dart';
 
-import '../domain/models.dart';
 import '../state/garden_controller.dart';
 import '../widgets/garden_widgets.dart';
 import '../widgets/mint_symbol.dart';
+import '../widgets/device_setup.dart';
 import 'licenses_screen.dart';
 
 class SettingsScreen extends StatelessWidget {
+  static const _version = '1.0.0';
+
   const SettingsScreen({
     super.key,
     required this.controller,
@@ -87,28 +89,30 @@ class SettingsScreen extends StatelessWidget {
             _SettingsItem(
               icon: Icons.eco_outlined,
               title: 'Automação e irrigação',
-              subtitle: 'Modo, limites e controle simulado',
+              subtitle: controller.device.link == null
+                  ? 'Modo e limites de simulação'
+                  : 'Controle da bomba real em Irrigação',
               onTap: onIrrigation,
             ),
             const Divider(height: 1),
             _SettingsItem(
               icon: Icons.sensors,
               title: 'Sensores e dispositivos',
-              subtitle: 'Simulador local • ESP32 no futuro',
+              subtitle: controller.device.link == null
+                  ? 'Conectar ESP32'
+                  : 'ESP32 vinculado • ${controller.device.link!.host}',
               onTap: () => _open(
                 context,
                 'Sensores e dispositivos',
                 (_) => Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    const Notice('Nenhum dispositivo físico conectado.'),
-                    const SizedBox(height: 20),
                     Surface(
                       child: SwitchListTile.adaptive(
                         contentPadding: EdgeInsets.zero,
                         title: const Text('Sensor de temperatura'),
                         subtitle: const Text(
-                          'Exibir temperatura simulada nas leituras.',
+                          'Exibir temperatura simulada nas plantas sem ESP32.',
                         ),
                         value: controller.temperatureEnabled,
                         onChanged: controller.busy
@@ -117,17 +121,7 @@ class SettingsScreen extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(height: 20),
-                    Text(
-                      controller.repository.connection ==
-                              DeviceConnection.disconnected
-                          ? 'Cenário de desconexão do simulador ativo.'
-                          : 'Fonte atual: simulador local.',
-                    ),
-                    const SizedBox(height: 12),
-                    const Text(
-                      'A integração com ESP32 será adicionada em uma próxima etapa. '
-                      'O protocolo e a calibração serão definidos junto ao firmware.',
-                    ),
+                    DeviceSetup(controller: controller),
                   ],
                 ),
               ),
@@ -201,7 +195,7 @@ class SettingsScreen extends StatelessWidget {
             _SettingsItem(
               icon: Icons.info_outline,
               title: 'Sobre o MyGarden',
-              subtitle: 'Versão 0.1.0',
+              subtitle: 'Versão $_version',
               onTap: () => _open(
                 context,
                 'Sobre o MyGarden',
@@ -212,7 +206,7 @@ class SettingsScreen extends StatelessWidget {
                       const BrandWordmark(),
                       const SizedBox(height: 20),
                       const Text(
-                        'Seu jardim, mais inteligente.\nVersão 0.1.0 • modo de simulação',
+                        'Seu jardim, mais inteligente.\nVersão $_version • simulador e ESP32',
                       ),
                       const SizedBox(height: 16),
                       const Text(

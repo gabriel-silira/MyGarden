@@ -1,6 +1,6 @@
 # MyGarden — protocolo local HTTP v1
 
-Contrato para o ESP32 e o futuro adaptador Flutter. Base: `http://<ip-do-esp32>/api/v1`. O aplicativo atual não chama essa API; continua usando o simulador.
+Contrato para o ESP32 e o aplicativo Flutter. Base: `http://<ip-do-esp32>/api/v1`. A planta vinculada no app usa esta API; plantas sem vínculo continuam no simulador.
 
 ## Identidade, rede e autenticação
 
@@ -28,6 +28,7 @@ O `WebServer` é síncrono e atende um cliente por vez. Clientes lentos ou grand
 | `POST /irrigation` | Solicitar pulso manual ou avaliação automática |
 | `GET /irrigation?sequence=N` | Consultar execução sem acioná-la novamente |
 | `POST /irrigation/stop` | Desligar e desarmar, de forma idempotente |
+| `POST /autonomy` | Ativar/desativar a rega automática local e salvar a escolha |
 
 ### Status e leitura
 
@@ -39,8 +40,8 @@ Respostas de sucesso incluem `apiVersion`, `firmwareVersion`, `deviceId`, `bootI
 |---|---|
 | `connection`, `ip`, `hostname` | Estado Wi-Fi e endereço local |
 | `lastAcceptedSequence` | Maior sequência aceita neste boot; não é contador persistente |
-| `capabilities` | Solo disponível, temperatura ausente, uma planta, ausência de autonomia/histórico persistente e opção automática |
-| `pump` | `state`, `hardwareEnabled`, `polarityConfirmed`, `feedbackAvailable`, `armed`, `armRemainingMs`, `cooldownRemainingMs`, `budgetUsedMs`, `budgetLimitMs`, `budgetWindowMs`, `maxPulseMs` |
+| `capabilities` | Solo disponível, temperatura ausente, uma planta, `autonomousIrrigation` conforme configuração e armazenamento, opção automática e ausência de histórico persistente |
+| `pump` | `state`, `hardwareEnabled`, `polarityConfirmed`, `feedbackAvailable`, `armed`, `armRemainingMs`, `cooldownRemainingMs`, `budgetUsedMs`, `budgetLimitMs`, `budgetWindowMs`, `maxPulseMs`, `maxManualPulseMs` |
 | `calibration` | `confirmed`, `storageReady` e referências `dryRaw`/`wetRaw` quando válidas |
 | `sample`, `reading` | Diagnóstico e leitura descritos abaixo |
 | `command`, `event` | Último comando aceito e eventual evento final; ambos nulos antes do primeiro comando |
@@ -52,7 +53,7 @@ Respostas de sucesso incluem `apiVersion`, `firmwareVersion`, `deviceId`, `bootI
 ```json
 {
   "apiVersion": 1,
-  "firmwareVersion": "0.1.0",
+  "firmwareVersion": "0.2.2",
   "deviceId": "identificador-do-esp32",
   "bootId": "boot-id-atual",
   "plantId": "id-do-cadastro-vinculado",
@@ -118,7 +119,7 @@ Se a bomba estiver em execução, a calibração responde `409 busy`. Fora de ex
 }
 ```
 
-Validade de cinco minutos. Apresentar o estado devolvido, sem inferi-lo pela intenção enviada. Não armar automaticamente ao ler sensor ou abrir tela. Reiniciar ou executar parada explícita exige novo armamento antes de outro acionamento.
+Validade de cinco minutos para comandos do cliente. Apresentar o estado devolvido, sem inferi-lo pela intenção enviada. O app não deve armar automaticamente ao ler sensor ou abrir tela. Reiniciar ou executar parada explícita exige novo armamento antes de outro comando manual; a rega autônoma, quando habilitada, usa sua própria decisão local.
 
 A resposta `200` inclui `armed: true` e `armRemainingMs`. Armamento exige hardware habilitado, rede e amostra válida/calibrada/recente; não é aceito durante uma execução. Uma nova ação explícita de armar, em repouso, renova o prazo.
 
@@ -146,10 +147,10 @@ O exemplo mostra um pulso curto e limites demonstrativos; **não recomenda dura�
 | `plantId` | Única planta configurada |
 | `sequence` | Inteiro sem sinal de 32 bits, maior que zero; crescente por `bootId` |
 | `mode` | `manual` ou `automatic` |
-| `durationMs` | Inteiro de 100 a 5000 ms |
+| `durationMs` | Inteiro de 100 a 5000 ms em `manual`, ou até 30000 ms em `automatic` |
 | `minimum`, `target` | Escala 0–100, mínimo menor que alvo |
 
-Configuração, calibração, armamento, rede, sensor, tempos e intervalo são verificados no dispositivo. Manual exige umidade abaixo do alvo. Automático exige `MYGARDEN_AUTOMATIC_ENABLED=1` e umidade abaixo do mínimo. A decisão pode ser negada mesmo se o app habilitou o botão.
+Configuração, calibração, armamento, rede, sensor, tempos e intervalo são verificados no dispositivo. Um pulso manual pode ser pedido mesmo quando a umidade está acima do alvo; continua limitado a 5 segundos, com intervalo de 60 segundos e orçamento por hora. Automático enviado pela API exige `MYGARDEN_AUTOMATIC_ENABLED=1` e umidade abaixo do mínimo; `MYGARDEN_AUTONOMOUS_ENABLED` habilita apenas a decisão local. A decisão pode ser negada mesmo se o app habilitou o botão.
 
 - `202 Accepted`: comando aceito; **não significa conclusão**.
 - `200 OK` para repetição reconhecida: estado do comando conhecido, sem novo acionamento.
@@ -203,6 +204,10 @@ Desliga e desarma. Repetir não inicia operação. Timeout não comprova desliga
 
 A resposta inclui `armed: false`, `pumpRunning: false` e o último `command`/`event`, se houver.
 
+### Rega automática local
+
+`POST /autonomy` recebe `bootId`, `plantId` e `enabled` (`true` ou `false`). Requer autenticação. A escolha é salva no ESP32 e continua após reiniciar. Desativar interrompe um pulso automático em andamento; ativar exige novamente 30 segundos de leitura seca antes de iniciar outro. `capabilities.autonomousIrrigation` informa o estado atual e `capabilities.autonomyConfigurable` indica se o firmware permite a opção. `POST /irrigation/stop` para apenas o pulso atual e não desativa a automação.
+
 ## Erros
 
 Erros têm o formato `{"error":{"code":"codigo"},"bootId":"boot-id-atual"}`. Não há mensagem localizada no firmware; o adaptador deve traduzi-los sem descartar o código.
@@ -217,16 +222,16 @@ Erros têm o formato `{"error":{"code":"codigo"},"bootId":"boot-id-atual"}`. Nã
 | 413 | `body_too_large` |
 | 415 | `json_required` |
 | 429 | `cooldown`, `budget_exceeded` |
-| 503 | `device_not_configured`, `hardware_disabled`, `network_lost`, `calibration_storage_unavailable`, `calibration_save_failed` |
+| 503 | `device_not_configured`, `hardware_disabled`, `network_lost`, `calibration_storage_unavailable`, `calibration_save_failed`, `autonomy_unavailable`, `autonomy_save_failed` |
 
 `conflict` significa sequência retida com corpo de comando diferente. `stale_sequence` significa sequência não retida que é menor ou igual à maior aceita. As verificações de autenticação/origem/JSON/identidade podem rejeitar a chamada antes da política da bomba.
 
-Para `cooldown` e `budget_exceeded`, consulte o status; não há `Retry-After` nem estimativa de liberação do orçamento na resposta de erro. O orçamento considera integralmente cada pulso concluído dentro da última hora, mais tempo de execução atual, de maneira conservadora nos limites da janela. Intervalo, orçamento e eventos não sobrevivem a reset; calibração salva é a única configuração de controle persistida em NVS nesta versão.
+Para `cooldown` e `budget_exceeded`, consulte o status; não há `Retry-After` nem estimativa de liberação do orçamento na resposta de erro. O orçamento considera integralmente cada pulso concluído dentro da última hora, mais tempo de execução atual, de maneira conservadora nos limites da janela. Intervalo curto, orçamento e eventos não sobrevivem a reset; calibração e início da última rega ficam em NVS. O descanso autônomo de 15 minutos depende do horário sincronizado e permanece após reset.
 
 ## Semântica de integração
 
 - Firmware decide prontidão e parada. Timer no celular não substitui o limite local.
-- `automatic` é intenção avaliada quando enviada. Não há programação diária ou automação com app fechado.
+- `automatic` é intenção avaliada quando enviada. Com `MYGARDEN_AUTONOMOUS_ENABLED=1`, o ESP32 também pode iniciar rega sozinho após 30 segundos de solo seco, respeitando o descanso persistido de 15 minutos. Não há programação diária.
 - Cache de oito comandos não é histórico permanente. O app deve importar eventos localmente, com IDs estáveis e sem duplicação.
 - Não há séries demonstrativas. `GardenRepository.history()` físico pode retornar lista vazia inicialmente.
 - O adaptador deve preservar estados e metadados do envelope necessários para explicar indisponibilidade, horário e duração efetiva, sem fabricar campos para satisfazer modelos atuais.

@@ -208,16 +208,17 @@ class _GardenShellState extends State<GardenShell> {
                                   ),
                                 ),
                               IconButton(
-                                tooltip: 'Sobre a simulação',
+                                tooltip: 'Sobre a origem dos dados',
                                 onPressed: () => showDialog<void>(
                                   context: context,
                                   builder: (context) => AlertDialog(
-                                    title: const Text(
-                                      'Um jardim para experimentar',
-                                    ),
-                                    content: const Text(
-                                      'Todas as leituras e irrigações são simuladas. Nenhum controlador físico está conectado. '
-                                      'Experimente diferentes condições em Monitoramento.',
+                                    title: const Text('Origem dos dados'),
+                                    content: Text(
+                                      controller.physicalPlant
+                                          ? 'A planta selecionada usa o ESP32. '
+                                                'Outras plantas continuam no simulador.'
+                                          : 'Esta planta usa o simulador. '
+                                                'Vincule o ESP32 em Configurações.',
                                     ),
                                     actions: [
                                       TextButton(
@@ -268,7 +269,9 @@ class _GardenShellState extends State<GardenShell> {
                                               const SizedBox(width: 6),
                                               Expanded(
                                                 child: Text(
-                                                  'Simulação • nenhum hardware conectado',
+                                                  controller.physicalPlant
+                                                      ? 'ESP32 • planta física selecionada'
+                                                      : 'Simulação • planta selecionada',
                                                   style: Theme.of(context)
                                                       .textTheme
                                                       .bodySmall,
@@ -283,7 +286,8 @@ class _GardenShellState extends State<GardenShell> {
                                               bottom: 12,
                                             ),
                                             child: LinearProgressIndicator(
-                                              semanticsLabel: 'Operação simulada em andamento',
+                                              semanticsLabel:
+                                                  'Operação em andamento',
                                             ),
                                           ),
                                         if (controller.error != null)

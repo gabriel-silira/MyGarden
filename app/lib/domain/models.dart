@@ -74,6 +74,15 @@ class Plant {
     deviceId: deviceId,
     irrigation: irrigation ?? this.irrigation,
   );
+  Plant withDeviceId(String? value) => Plant(
+    id: id,
+    name: name,
+    species: species,
+    notes: notes,
+    icon: icon,
+    deviceId: value,
+    irrigation: irrigation,
+  );
   Map<String, dynamic> toJson() => {
     'id': id,
     'name': name,

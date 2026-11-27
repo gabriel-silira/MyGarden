@@ -10,14 +10,17 @@
 namespace garden {
 
 constexpr uint32_t kMinimumPulseMs = 100;
-constexpr uint32_t kMaximumPulseMs = 5000;
+constexpr uint32_t kMaximumManualPulseMs = 5000;
+constexpr uint32_t kMaximumPulseMs = 30000;
 constexpr uint32_t kCooldownMs = 60000;
 constexpr uint32_t kMaximumSampleAgeMs = 3000;
 constexpr uint32_t kArmLeaseMs = 300000;
 constexpr uint32_t kBudgetWindowMs = 3600000;
-constexpr uint32_t kBudgetMaximumMs = 30000;
+constexpr uint32_t kBudgetMaximumMs = 120000;
 constexpr size_t kEventCapacity = 8;
 constexpr size_t kBudgetCapacity = 64;
+constexpr uint32_t kAutonomousDryConfirmMs = 30000;
+constexpr int64_t kAutonomousRestMs = 900000;
 
 enum class Mode { Manual, Automatic };
 enum class Result {
@@ -85,6 +88,17 @@ struct Calibration {
 bool calibrationValid(const Calibration& calibration);
 bool calibratedMoisture(const Calibration& calibration, int raw,
                         float& moisture);
+// Requires sustained dryness and a trusted wall clock for a rest period that
+// remains valid across reboots. The caller persists lastStartUnixMs before use.
+class AutonomousPolicy {
+ public:
+  void observe(const SensorSample& sample, uint32_t nowMs, float minimum);
+  bool ready(uint32_t nowMs, int64_t unixMs, int64_t lastStartUnixMs) const;
+  void reset();
+ private:
+  bool dry_ = false;
+  uint32_t drySinceMs_ = 0;
+};
 const char* resultName(Result result);
 const char* stopReasonName(StopReason reason);
 const char* modeName(Mode mode);

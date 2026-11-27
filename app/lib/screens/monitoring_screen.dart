@@ -4,6 +4,7 @@ import '../domain/models.dart';
 import '../state/garden_controller.dart';
 import '../widgets/garden_widgets.dart';
 import '../widgets/trend_chart.dart';
+import '../widgets/device_panel.dart';
 
 class MonitoringScreen extends StatefulWidget {
   const MonitoringScreen({
@@ -24,6 +25,45 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
   @override
   Widget build(BuildContext context) {
     final controller = widget.controller;
+    if (controller.physicalPlant) {
+      final real = controller.readings
+          .where((r) => r.source == DataSource.device)
+          .toList();
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SectionTitle(
+            'Monitoramento',
+            subtitle: 'Leituras reais de ${controller.selectedPlant!.name}.',
+            action: IconButton.filledTonal(
+              tooltip: 'Atualizar leitura',
+              onPressed: controller.busy ? null : controller.refresh,
+              icon: const Icon(Icons.refresh),
+            ),
+          ),
+          const SizedBox(height: 16),
+          DevicePanel(controller: controller),
+          const SizedBox(height: 16),
+          if (controller.latest?.source == DataSource.device)
+            ReadingSummary(controller: controller),
+          const SizedBox(height: 16),
+          _ChartPanel(
+            title: 'Umidade real',
+            value: controller.latest?.source == DataSource.device
+                ? '${controller.latest!.moisture.round()}%'
+                : '—',
+            icon: Icons.water_drop_outlined,
+            child: TrendChart(readings: real),
+          ),
+          const SizedBox(height: 16),
+          TextButton.icon(
+            onPressed: () => widget.navigate(3),
+            icon: const Icon(Icons.water_drop_outlined),
+            label: const Text('Controlar irrigação'),
+          ),
+        ],
+      );
+    }
     final cutoff = DateTime.now().subtract(Duration(hours: _hours));
     final readings = controller.readings
         .where((r) => !r.timestamp.isBefore(cutoff))

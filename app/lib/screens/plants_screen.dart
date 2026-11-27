@@ -77,11 +77,15 @@ class PlantsScreen extends StatelessWidget {
                             ),
                             const SizedBox(height: 16),
                             Text(
-                              'Fonte: simulador • ${plant.deviceId ?? 'sem dispositivo físico associado'}',
+                              controller.device.isBoundTo(plant.id)
+                                  ? 'Fonte: ESP32 • ${plant.deviceId}'
+                                  : 'Fonte: simulador',
                             ),
                             const SizedBox(height: 8),
                             Text(
-                              'Limite ${plant.irrigation.minimum.round()}% • alvo ${plant.irrigation.target.round()}%',
+                              controller.device.isBoundTo(plant.id)
+                                  ? 'Rega automática do ESP32: limite 35% • alvo 65%'
+                                  : 'Limite ${plant.irrigation.minimum.round()}% • alvo ${plant.irrigation.target.round()}%',
                             ),
                           ],
                         ),
@@ -155,7 +159,7 @@ class PlantsScreen extends StatelessWidget {
         Padding(
           padding: const EdgeInsets.only(top: 8),
           child: Text(
-            'Toque em uma planta para acompanhar suas leituras. Os estados indicam a faixa de umidade simulada.',
+            'Toque em uma planta para acompanhar suas leituras. Cada planta mostra a fonte dos seus dados.',
             style: Theme.of(context).textTheme.bodySmall,
           ),
         ),
