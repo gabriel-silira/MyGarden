@@ -18,7 +18,8 @@ bool validRequest(const Request& request) {
   return request.sequence > 0 && request.durationMs >= kMinimumPulseMs &&
          request.durationMs <= (request.mode == Mode::Manual ?
                                 kMaximumManualPulseMs : kMaximumPulseMs) &&
-         (request.mode == Mode::Manual || request.mode == Mode::Automatic) &&
+         (request.mode == Mode::Automatic || (request.mode == Mode::Manual &&
+          request.durationMs >= 1000 && request.durationMs % 1000 == 0)) &&
          std::isfinite(request.minimum) && std::isfinite(request.target) &&
          request.minimum >= 0 && request.minimum < request.target &&
          request.target <= 100;
@@ -47,25 +48,36 @@ bool calibratedMoisture(const Calibration& calibration, int raw,
 }
 
 void AutonomousPolicy::observe(const SensorSample& sample, uint32_t nowMs,
-                               float minimum) {
-  const bool dry = sample.valid && sample.calibrated &&
+                               float minimum, float target) {
+  const bool usable = sample.valid && sample.calibrated &&
                    std::isfinite(sample.moisture) &&
-                   sample.moisture >= 0 && sample.moisture < minimum &&
+                   sample.moisture >= 0 && sample.moisture < target &&
                    elapsed(nowMs, sample.sampledAtMs) <= kMaximumSampleAgeMs;
-  if (!dry) { dry_ = false; return; }
+  if (!usable) { reset(); return; }
+  if (!cycleActive_ && sample.moisture >= minimum) { dry_ = false; return; }
   if (!dry_) { dry_ = true; drySinceMs_ = nowMs; }
 }
 
-bool AutonomousPolicy::ready(uint32_t nowMs, int64_t unixMs,
-                             int64_t lastStartUnixMs) const {
-  return dry_ && elapsed(nowMs, drySinceMs_) >= kAutonomousDryConfirmMs &&
-         unixMs > 0 && lastStartUnixMs >= 0 &&
-         (lastStartUnixMs == 0 ||
-          (unixMs >= lastStartUnixMs &&
-           unixMs - lastStartUnixMs >= kAutonomousRestMs));
+bool AutonomousPolicy::ready(uint32_t nowMs, int64_t unixMs) const {
+  return unixMs > 0 && dry_ && elapsed(nowMs, drySinceMs_) >= kAutonomousDryConfirmMs;
 }
 
-void AutonomousPolicy::reset() { dry_ = false; }
+void AutonomousRest::reserve(int64_t endBoundUnixMs, uint32_t now) {
+  endBoundUnixMs_ = endBoundUnixMs;
+  unknownClock_ = endBoundUnixMs == 0;
+  reservedAtMs_ = now;
+}
+
+bool AutonomousRest::pending(const Event* event, uint32_t now, int64_t wall, uint32_t restMs) const {
+  if (event) {
+    if (event->running) return true;
+    return elapsed(now, event->startedAtMs + event->actualDurationMs) < restMs;
+  }
+  if (unknownClock_) return elapsed(now, reservedAtMs_) < restMs;
+  return endBoundUnixMs_ > 0 && (wall < endBoundUnixMs_ || wall - endBoundUnixMs_ < restMs);
+}
+
+void AutonomousPolicy::reset() { dry_ = false; cycleActive_ = false; }
 
 SafetyController::SafetyController(bool hardwareEnabled, bool automaticAllowed)
     : hardwareEnabled_(hardwareEnabled), automaticAllowed_(automaticAllowed) {}
@@ -96,8 +108,8 @@ Result SafetyController::arm(uint32_t nowMs, bool networkConnected) {
   return Result::Accepted;
 }
 
-Result SafetyController::start(const Request& request, uint32_t nowMs,
-                               bool networkConnected) {
+Result SafetyController::checkStart(const Request& request, uint32_t nowMs,
+                               bool networkConnected, bool continuingCycle) {
   tick(nowMs, networkConnected);
   // Reconciliation precedes readiness checks. A retry cannot turn a completed
   // command into a new activation, even after a disconnect or expired lease.
@@ -118,16 +130,24 @@ Result SafetyController::start(const Request& request, uint32_t nowMs,
   if (request.mode == Mode::Automatic && sample_.moisture >= request.target) {
     return Result::TargetReached;
   }
-  if (request.mode == Mode::Automatic && sample_.moisture >= request.minimum) {
+  if (request.mode == Mode::Automatic && !continuingCycle && sample_.moisture >= request.minimum) {
     return Result::NotDry;
   }
-  if (cooldownRemainingMs(nowMs) != 0) return Result::Cooldown;
+  if ((request.mode == Mode::Manual ? cooldownRemainingMs(nowMs) :
+                                      automaticCooldownMs(nowMs)) != 0) return Result::Cooldown;
   // Reserve the full requested pulse before energizing. Only one run exists.
   const uint32_t used = budgetUsedMs(nowMs);
-  if (used > kBudgetMaximumMs || request.durationMs > kBudgetMaximumMs - used) {
+  if (budget_[nextBudget_].used || used > kBudgetMaximumMs || request.durationMs > kBudgetMaximumMs - used) {
     return Result::BudgetExceeded;
   }
 
+  return Result::Accepted;
+}
+
+Result SafetyController::start(const Request& request, uint32_t nowMs, bool networkConnected,
+                               bool continuingCycle) {
+  const Result result = checkStart(request, nowMs, networkConnected, continuingCycle);
+  if (result != Result::Accepted) return result;
   currentEvent_ = nextEvent_;
   nextEvent_ = (nextEvent_ + 1) % kEventCapacity;
   Event& event = events_[currentEvent_];
@@ -146,6 +166,7 @@ void SafetyController::finish(uint32_t nowMs, StopReason reason) {
   event.actualDurationMs = elapsed(nowMs, event.startedAtMs);
   event.reason = reason;
   event.running = false;
+  heldCooldownMs_ = manualCooldownMs_;
   lastFinishedAtMs_ = nowMs;
   hasFinished_ = true;
   BudgetEntry& entry = budget_[nextBudget_];
@@ -161,7 +182,7 @@ void SafetyController::revoke(uint32_t nowMs, StopReason reason) {
 }
 
 void SafetyController::pruneBudget(uint32_t nowMs) {
-  if (hasFinished_ && elapsed(nowMs, lastFinishedAtMs_) >= kCooldownMs) {
+  if (hasFinished_ && cooldownRemainingMs(nowMs) == 0 && automaticCooldownMs(nowMs) == 0) {
     hasFinished_ = false;
   }
   for (size_t i = 0; i < kBudgetCapacity; ++i) {
@@ -242,7 +263,25 @@ uint32_t SafetyController::budgetUsedMs(uint32_t nowMs) const {
 uint32_t SafetyController::cooldownRemainingMs(uint32_t nowMs) const {
   if (!hasFinished_) return 0;
   const uint32_t age = elapsed(nowMs, lastFinishedAtMs_);
+  return age >= heldCooldownMs_ ? 0 : heldCooldownMs_ - age;
+}
+uint32_t SafetyController::automaticCooldownMs(uint32_t nowMs) const {
+  if (!hasFinished_) return 0;
+  const uint32_t age = elapsed(nowMs, lastFinishedAtMs_);
   return age >= kCooldownMs ? 0 : kCooldownMs - age;
+}
+void SafetyController::setManualCooldown(uint32_t seconds) {
+  manualCooldownMs_ = seconds * 1000;
+}
+void SafetyController::beginBootRest(uint32_t nowMs) {
+  hasFinished_ = true;
+  heldCooldownMs_ = manualCooldownMs_;
+  lastFinishedAtMs_ = nowMs;
+}
+bool SafetyController::manualAvailable(uint32_t nowMs) const {
+  return readiness(nowMs, true) == Result::Accepted && !running() &&
+         cooldownRemainingMs(nowMs) == 0 && lastAcceptedSequence_ < UINT32_MAX &&
+         !budget_[nextBudget_].used && budgetUsedMs(nowMs) <= kBudgetMaximumMs - 1000;
 }
 uint32_t SafetyController::armRemainingMs(uint32_t nowMs) const {
   if (!armed_) return 0;

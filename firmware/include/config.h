@@ -63,7 +63,7 @@ constexpr uint32_t kSampleIntervalMs = 500;
 constexpr uint32_t kSafetyPeriodMs = 10;
 constexpr uint32_t kWifiRetryMs = 15000;
 constexpr size_t kMaxBodyBytes = 1024;
-constexpr const char* kVersion = "0.2.2";
+constexpr const char* kVersion = "0.4.0";
 static_assert(kSoilPin != kRelayPin, "GPIOs devem ser distintos");
 static_assert(kRelayActiveLevel >= -1 && kRelayActiveLevel <= 1, "Polaridade: -1, 0 ou 1");
 static_assert(sizeof(MYGARDEN_PLANT_ID) <= 65, "plantId: maximo 64 caracteres");

@@ -47,7 +47,8 @@ void main() {
         expect(body['durationMs'], 5000);
         expect(body['target'], 65);
         accepted = true;
-        return http.Response('{}', 202);
+        return http.Response(jsonEncode({'deviceId': 'esp-test', 'plantId': 'mint', 'bootId': 'boot-test',
+          'command': {'sequence': 8, 'requestedDurationMs': 5000}}), 202);
       }
       fail('Rota inesperada: $path');
     });

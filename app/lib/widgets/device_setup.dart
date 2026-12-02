@@ -51,7 +51,7 @@ class _DeviceSetupState extends State<DeviceSetup> {
           Text('Vinculado: ${link.deviceId} • planta ${link.plantId}'),
           const SizedBox(height: 12),
           OutlinedButton(
-            onPressed: _working
+            onPressed: _working || controller.device.controlling
                 ? null
                 : () async {
                     setState(() => _working = true);
@@ -106,7 +106,7 @@ class _DeviceSetupState extends State<DeviceSetup> {
         ],
         const SizedBox(height: 16),
         FilledButton.icon(
-          onPressed: _working || selected == null
+          onPressed: _working || controller.device.controlling || selected == null
               ? null
               : () async {
                   setState(() {

@@ -4,10 +4,11 @@ import '../state/garden_controller.dart';
 import '../widgets/garden_widgets.dart';
 import '../widgets/mint_symbol.dart';
 import '../widgets/device_setup.dart';
+import '../widgets/irrigation_settings.dart';
 import 'licenses_screen.dart';
 
 class SettingsScreen extends StatelessWidget {
-  static const _version = '1.0.0';
+  static const _version = '1.1.0';
 
   const SettingsScreen({
     super.key,
@@ -93,6 +94,14 @@ class SettingsScreen extends StatelessWidget {
                   ? 'Modo e limites de simulação'
                   : 'Controle da bomba real em Irrigação',
               onTap: onIrrigation,
+            ),
+            const Divider(height: 1),
+            _SettingsItem(
+              icon: Icons.timer_outlined,
+              title: 'Configurações de irrigação',
+              subtitle: 'Umidade, pulso, descanso e intervalos de rega',
+              onTap: () => _open(context, 'Configurações de irrigação',
+                  (_) => IrrigationSettingsPanel(device: controller.device)),
             ),
             const Divider(height: 1),
             _SettingsItem(

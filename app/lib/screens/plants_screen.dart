@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../data/esp32_device.dart';
+
 import '../domain/models.dart';
 import '../state/garden_controller.dart';
 import '../widgets/garden_widgets.dart';
@@ -55,6 +57,7 @@ class PlantsScreen extends StatelessWidget {
                   await editPlant(context, controller, plant);
                 }
                 if (value == 'details' && context.mounted) {
+                  final profile = controller.device.snapshot?.intervals?.automatic;
                   await showDialog<void>(
                     context: context,
                     builder: (context) => AlertDialog(
@@ -84,7 +87,8 @@ class PlantsScreen extends StatelessWidget {
                             const SizedBox(height: 8),
                             Text(
                               controller.device.isBoundTo(plant.id)
-                                  ? 'Rega automática do ESP32: limite 35% • alvo 65%'
+                                  ? profile == null ? 'Limites automáticos indisponíveis.' :
+                                    'Rega automática do ESP32: limite ${formatMoisture(profile.minimum)}% • alvo ${formatMoisture(profile.target)}%'
                                   : 'Limite ${plant.irrigation.minimum.round()}% • alvo ${plant.irrigation.target.round()}%',
                             ),
                           ],

@@ -9,7 +9,7 @@ app/        Aplicativo Flutter para Android, com suporte web para testes
 firmware/   Firmware C++ ESP32 e protocolo local usado pelo aplicativo
 ```
 
-## Aplicativo 1.0.0
+## Aplicativo 1.1.0
 
 - Cadastro, edição e remoção de plantas.
 - Escolha de ícone por planta: hortelã, cidreira ou cebolinha.
@@ -19,7 +19,9 @@ firmware/   Firmware C++ ESP32 e protocolo local usado pelo aplicativo
 - Temas claro, escuro e do sistema.
 - Salvamento local dos cadastros e preferências.
 
-**A hortelã pode ser vinculada ao ESP32** em Configurações → Sensores e dispositivos, informando o IP e o token local. O app mostra a umidade real, o estado da bomba, permite um pulso manual de até 5 segundos, parada e ativação da rega automática. O ESP32 decide a rega automática mesmo com o app fechado. O histórico do app continua salvo neste dispositivo; outras plantas podem permanecer simuladas.
+**A hortelã pode ser vinculada ao ESP32** em Configurações → Sensores e dispositivos, informando o IP e o token local. O app mostra a umidade real, o estado da bomba, permite um pulso manual de 1 a 10 segundos (padrão de 5 segundos), parada e ativação da rega automática. O ESP32 decide a rega automática mesmo com o app fechado. O histórico do app continua salvo neste dispositivo; outras plantas podem permanecer simuladas.
+
+Em **Configurações → Configurações de irrigação**, ajuste a umidade de início, o alvo, a duração máxima de cada pulso, o descanso, a frequência de avaliação e a espera manual. O firmware 0.4.0 guarda as configurações e conduz o ciclo com o app fechado. A tela de irrigação mostra o tempo restante informado pela placa e permite interromper o pulso.
 
 O histórico não expira automaticamente. Excluir uma planta remove seus registros. Não há backup em nuvem: desinstalar o app ou limpar seus dados pode apagar o histórico. Na prévia web, os registros pertencem ao navegador e endereço usados, sem sincronização com o celular.
 

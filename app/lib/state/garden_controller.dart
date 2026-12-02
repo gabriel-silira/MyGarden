@@ -42,6 +42,16 @@ class GardenController extends ChangeNotifier {
   String gardenName = 'Meu jardim';
   ThemeMode themeMode = ThemeMode.system;
   bool temperatureEnabled = true;
+  int? _manualSelection;
+  int get selectedManualSeconds =>
+      (_manualSelection ?? device.snapshot?.lastManualSeconds ?? 5)
+          .clamp(1, device.snapshot?.maxManualSeconds ?? 10);
+  void selectManualSeconds(int value) {
+    if (value < 1 || value > 10 || device.snapshot?.running == true) return;
+    _manualSelection = value;
+    _emit();
+  }
+  Future<bool> saveManualDuration() => _save();
   bool busy = false;
   bool initialized = false;
   bool _disposed = false;
@@ -78,19 +88,14 @@ class GardenController extends ChangeNotifier {
       : SimulationScenario.balanced;
   bool get physicalPlant => device.isBoundTo(selectedId);
   bool get canIrrigate {
-    if (busy || latest == null || error != null) return false;
+    if (busy) return false;
     if (physicalPlant) {
       final state = device.snapshot;
       return device.error == null &&
           !device.controlling &&
-          state != null &&
-          !state.running &&
-          state.sampleValid &&
-          state.calibrated &&
-          state.moisture != null &&
-          state.cooldownMs == 0;
+          state?.canWater(selectedManualSeconds) == true;
     }
-    return repository.connection == DeviceConnection.simulated;
+    return latest != null && error == null && repository.connection == DeviceConnection.simulated;
   }
 
   void _onDeviceChanged() {
@@ -117,7 +122,10 @@ class GardenController extends ChangeNotifier {
         _pendingEvents.add(event);
         unawaited(_flushHistory());
       }
-      pump = state.running ? PumpState.running : PumpState.idle;
+      if (physicalPlant) pump = state.running ? PumpState.running : PumpState.idle;
+    } else if (physicalPlant) {
+      pump = PumpState.idle;
+      error = device.error;
     }
     _emit();
   }
@@ -150,6 +158,10 @@ class GardenController extends ChangeNotifier {
         themeMode = theme;
         gardenName = name;
         temperatureEnabled = temperature;
+        final duration = data['manualSeconds'];
+        if (duration is int && duration >= 1 && duration <= 10) {
+          _manualSelection = duration;
+        }
         selectedId = _plants.firstOrNull?.id;
       }
     } catch (_) {
@@ -221,6 +233,7 @@ class GardenController extends ChangeNotifier {
       'theme': themeMode.name,
       'gardenName': gardenName,
       'temperature': temperatureEnabled,
+      'manualSeconds': ?_manualSelection,
       'plants': _plants.map((p) => p.toJson()).toList(),
     });
     final saved = _saveQueue.then((_) async {
@@ -371,20 +384,14 @@ class GardenController extends ChangeNotifier {
   }
 
   Future<void> _irrigate(Plant plant, IrrigationMode mode) async {
+    if (device.isBoundTo(plant.id)) {
+      await device.water(seconds: selectedManualSeconds, target: 65);
+      // Confirmed events are imported by _onDeviceChanged, including early stops.
+      return;
+    }
     pump = PumpState.running;
     _emit();
-    IrrigationEvent event;
-    if (device.isBoundTo(plant.id)) {
-      await device.water(seconds: 5, target: 65);
-      event =
-          device.snapshot?.finishedEvent ??
-          (throw const GardenException(
-            'result_unknown',
-            'O ESP32 não confirmou o fim da irrigação. Confira o estado.',
-          ));
-    } else {
-      event = await repository.irrigate(plant, mode: mode);
-    }
+    final event = await repository.irrigate(plant, mode: mode);
     if (!_events.any((old) => old.id == event.id)) {
       _events.insert(0, event);
       _pendingEvents.add(event);
@@ -419,7 +426,7 @@ class GardenController extends ChangeNotifier {
     } finally {
       await _flushHistory();
       busy = false;
-      pump = PumpState.idle;
+      pump = physicalPlant && device.snapshot?.running == true ? PumpState.running : PumpState.idle;
       _emit();
     }
     return success;

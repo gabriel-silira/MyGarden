@@ -10,7 +10,7 @@
 namespace garden {
 
 constexpr uint32_t kMinimumPulseMs = 100;
-constexpr uint32_t kMaximumManualPulseMs = 5000;
+constexpr uint32_t kMaximumManualPulseMs = 10000;
 constexpr uint32_t kMaximumPulseMs = 30000;
 constexpr uint32_t kCooldownMs = 60000;
 constexpr uint32_t kMaximumSampleAgeMs = 3000;
@@ -20,7 +20,36 @@ constexpr uint32_t kBudgetMaximumMs = 120000;
 constexpr size_t kEventCapacity = 8;
 constexpr size_t kBudgetCapacity = 64;
 constexpr uint32_t kAutonomousDryConfirmMs = 30000;
-constexpr int64_t kAutonomousRestMs = 900000;
+
+struct IrrigationSettings {
+  uint32_t automaticMinutes = 1;
+  uint32_t manualCooldownSeconds = kCooldownMs / 1000;
+  float minimum = 35;
+  float target = 65;
+  uint32_t pulseMs = kMaximumPulseMs;
+  uint32_t restMinutes = 15;
+  uint32_t restMs() const { return restMinutes * 60000U; }
+  bool valid() const {
+    return automaticMinutes >= 1 && automaticMinutes <= 1440 &&
+           manualCooldownSeconds >= 5 && manualCooldownSeconds <= 300 &&
+           manualCooldownSeconds % 5 == 0 && minimum >= 0 && minimum < target &&
+           target <= 100 && pulseMs >= kMinimumPulseMs && pulseMs <= kMaximumPulseMs &&
+           restMinutes >= 1 && restMinutes <= 1440;
+  }
+};
+
+// Evaluations are independent of sensor sampling and of the rest after watering.
+class EvaluationTimer {
+ public:
+  void restart(uint32_t nowMs) { last_ = nowMs; }
+  bool due(uint32_t nowMs, uint32_t minutes) {
+    if (nowMs - last_ < minutes * 60000U) return false;
+    last_ = nowMs;
+    return true;
+  }
+ private:
+  uint32_t last_ = 0;
+};
 
 enum class Mode { Manual, Automatic };
 enum class Result {
@@ -88,14 +117,26 @@ struct Calibration {
 bool calibrationValid(const Calibration& calibration);
 bool calibratedMoisture(const Calibration& calibration, int raw,
                         float& moisture);
-// Requires sustained dryness and a trusted wall clock for a rest period that
-// remains valid across reboots. The caller persists lastStartUnixMs before use.
+// Rest starts at the measured stop. A reboot uses the end bound reserved in
+// flash before the relay was energized, or a full rest if the clock was unknown.
+class AutonomousRest {
+ public:
+  void reserve(int64_t endBoundUnixMs, uint32_t now);
+  bool pending(const Event* event, uint32_t now, int64_t wall, uint32_t restMs) const;
+ private:
+  int64_t endBoundUnixMs_ = 0;
+  uint32_t reservedAtMs_ = 0;
+  bool unknownClock_ = false;
+};
 class AutonomousPolicy {
  public:
-  void observe(const SensorSample& sample, uint32_t nowMs, float minimum);
-  bool ready(uint32_t nowMs, int64_t unixMs, int64_t lastStartUnixMs) const;
+  void observe(const SensorSample& sample, uint32_t nowMs, float minimum, float target = 100);
+  bool ready(uint32_t nowMs, int64_t unixMs) const;
+  void pulseStarted() { cycleActive_ = true; }
+  bool continuing() const { return cycleActive_; }
   void reset();
  private:
+  bool cycleActive_ = false;
   bool dry_ = false;
   uint32_t drySinceMs_ = 0;
 };
@@ -109,7 +150,10 @@ class SafetyController {
                             bool automaticAllowed = false);
   void setSample(const SensorSample& sample);
   Result arm(uint32_t nowMs, bool networkConnected);
-  Result start(const Request& request, uint32_t nowMs, bool networkConnected);
+  Result checkStart(const Request& request, uint32_t nowMs, bool networkConnected,
+               bool continuingCycle = false);
+  Result start(const Request& request, uint32_t nowMs, bool networkConnected,
+               bool continuingCycle = false);
   void tick(uint32_t nowMs, bool networkConnected);
   // Both commands end the run (if any) and revoke the arm lease.
   void stop(uint32_t nowMs);
@@ -126,6 +170,10 @@ class SafetyController {
   uint32_t budgetUsedMs(uint32_t nowMs) const;
   uint32_t cooldownRemainingMs(uint32_t nowMs) const;
   uint32_t armRemainingMs(uint32_t nowMs) const;
+  uint32_t automaticCooldownMs(uint32_t nowMs) const;
+  void setManualCooldown(uint32_t seconds);
+  void beginBootRest(uint32_t nowMs);
+  bool manualAvailable(uint32_t nowMs) const;
 
  private:
   struct BudgetEntry {
@@ -148,6 +196,8 @@ class SafetyController {
   size_t nextEvent_ = 0;
   size_t currentEvent_ = 0;
   bool hasCurrent_ = false;
+  uint32_t manualCooldownMs_ = kCooldownMs;
+  uint32_t heldCooldownMs_ = kCooldownMs;
   bool hasFinished_ = false;
   uint32_t lastFinishedAtMs_ = 0;
   BudgetEntry budget_[kBudgetCapacity];

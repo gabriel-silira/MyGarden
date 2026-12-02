@@ -14,6 +14,7 @@
 
 #include "config.h"
 #include <GardenSafety.h>
+#include <IrrigationStorage.h>
 
 // A tarefa de seguranca controla o prazo da bomba independentemente de HTTP.
 // Nunca manter este mutex durante rede, Serial, JSON ou escrita na flash.
@@ -24,10 +25,17 @@ garden::AutonomousPolicy autonomous;
 WebServer server(80);
 Preferences preferences;
 bool storageReady = false;
+garden::IrrigationSettings irrigationSettings;
+garden::EvaluationTimer evaluationTimer;
+bool settingsHealthy = false;
+uint8_t lastManualSeconds = 5;  // Accessed by setup and the HTTP loop.
+bool settingsChanging = false;
+bool reservingAuto = false;
+bool reservingCommand = false;
+garden::AutonomousRest autoRest;
 bool serverStarted = false;
 bool autonomousStorageHealthy = false;
 bool autonomyRequested = config::kAutonomousEnabled;
-int64_t lastWateringUnixMs = 0;
 char deviceId[40] = {};
 char bootId[33] = {};
 char hostName[32] = {};
@@ -58,6 +66,9 @@ struct Snapshot {
   uint32_t lastSequence = 0;
   uint32_t cooldownMs = 0;
   uint32_t budgetUsedMs = 0;
+  uint32_t remainingMs = 0;
+  bool manualAvailable = false;
+  garden::IrrigationSettings settings;
   uint32_t armRemainingMs = 0;
   bool hasEvent = false;
   garden::Event event{};
@@ -106,6 +117,13 @@ Snapshot snapshot(uint32_t sequence = 0) {
   result.calibration = calibration;
   result.running = safety.running();
   result.armed = safety.armed();
+  result.settings = irrigationSettings;
+  result.manualAvailable = settingsHealthy && !reservingAuto && safety.manualAvailable(now);
+  const garden::Event* active = safety.currentEvent();
+  if (active && active->running) {
+    const uint32_t age = now - active->startedAtMs;
+    if (age < active->request.durationMs) result.remainingMs = active->request.durationMs - age;
+  }
   result.autonomousReady = config::kAutonomousEnabled &&
                            autonomousStorageHealthy && autonomyRequested;
   result.lastSequence = safety.lastAcceptedSequence();
@@ -145,8 +163,6 @@ Measurement sampleSoil() {
 
 void safetyTask(void*) {
   uint32_t lastSample = millis() - config::kSampleIntervalMs;
-  uint32_t lastAutoAttempt = 0;
-  bool attemptedAuto = false;
   bool autoWasRunning = false;
   TickType_t wake = xTaskGetTickCount();
   for (;;) {
@@ -166,57 +182,61 @@ void safetyTask(void*) {
       measurement = next;
       safety.setSample(next.sample);
       autonomous.observe(next.sample, next.sample.sampledAtMs,
-                         config::kAutonomousMinimum);
+                         irrigationSettings.minimum, irrigationSettings.target);
       lastSample = next.sample.sampledAtMs;
     }
     // Uma rega autonoma ja iniciada termina localmente mesmo se o Wi-Fi cair.
     // Comandos manuais pela API continuam sendo interrompidos pela perda da rede.
     safety.tick(millis(), connected || autoWasRunning);
     if (autoWasRunning && !safety.running()) {
+      if (safety.currentEvent()->reason != garden::StopReason::DurationElapsed) autonomous.reset();
       safety.disarm(millis());
       autoWasRunning = false;
     }
     const uint32_t decisionNow = millis();
-    const garden::Event* prior = safety.currentEvent();
-    const bool recentRun = prior && static_cast<uint32_t>(decisionNow - prior->startedAtMs) <
-                                         garden::kAutonomousRestMs;
-    autoCandidate = config::kAutonomousEnabled && autonomyRequested && readNow &&
+    const uint32_t restMs = irrigationSettings.restMs();
+    const bool resting = autoRest.pending(safety.currentEvent(), decisionNow, nowUnixMs, restMs);
+    const bool evaluate = readNow && evaluationTimer.due(decisionNow, irrigationSettings.automaticMinutes);
+    autoCandidate = evaluate && settingsHealthy && !settingsChanging &&
+                    !reservingCommand &&
+                    config::kAutonomousEnabled && autonomyRequested &&
                     autonomousStorageHealthy && !safety.running() && !safety.armed() &&
-                    !recentRun &&
-                    (!attemptedAuto || static_cast<uint32_t>(decisionNow - lastAutoAttempt) >= 60000) &&
-                    autonomous.ready(decisionNow, nowUnixMs, lastWateringUnixMs) &&
-                    safety.cooldownRemainingMs(decisionNow) == 0 &&
+                    !resting && autonomous.ready(decisionNow, nowUnixMs) &&
+                    safety.automaticCooldownMs(decisionNow) == 0 &&
                     safety.budgetUsedMs(decisionNow) <= garden::kBudgetMaximumMs -
-                                                        config::kAutonomousPulseMs &&
+                                                        irrigationSettings.pulseMs &&
                     safety.lastAcceptedSequence() < UINT32_MAX;
+    const uint32_t reservedPulseMs = irrigationSettings.pulseMs;
+    reservingAuto = autoCandidate;
     applyRelayLocked();
     unlockState();
     if (autoCandidate) {
-      attemptedAuto = true;
-      lastAutoAttempt = millis();
-      const StoredWatering stored{1, nowUnixMs};
+      const StoredWatering stored{2, nowUnixMs + reservedPulseMs};
       xSemaphoreTake(storageMutex, portMAX_DELAY);
       const bool saved = preferences.putBytes("lastWater", &stored, sizeof(stored)) ==
                          sizeof(stored);
       xSemaphoreGive(storageMutex);
       lockState();
+      const bool reservationActive = reservingAuto;
+      reservingAuto = false;
       if (!saved) autonomousStorageHealthy = false;
       else {
-        lastWateringUnixMs = nowUnixMs; // Reserva ANTES de energizar, inclusive apos reset.
+        autoRest.reserve(stored.startedUnixMs, millis());
         const uint32_t startNow = millis();
-        if (autonomyRequested && !safety.running() && !safety.armed() &&
-            safety.cooldownRemainingMs(startNow) == 0 &&
+        if (reservationActive && !settingsChanging && autonomyRequested && !safety.running() && !safety.armed() &&
+            safety.automaticCooldownMs(startNow) == 0 &&
             safety.budgetUsedMs(startNow) <= garden::kBudgetMaximumMs -
-                                             config::kAutonomousPulseMs &&
+                                             irrigationSettings.pulseMs &&
             safety.lastAcceptedSequence() < UINT32_MAX &&
             safety.arm(startNow, true) == garden::Result::Accepted) {
           garden::Request request{};
           request.sequence = safety.lastAcceptedSequence() + 1;
-          request.durationMs = config::kAutonomousPulseMs;
+          request.durationMs = irrigationSettings.pulseMs;
           request.mode = garden::Mode::Automatic;
-          request.minimum = config::kAutonomousMinimum;
-          request.target = config::kAutonomousTarget;
-          if (safety.start(request, startNow, true) == garden::Result::Accepted) {
+          request.minimum = irrigationSettings.minimum;
+          request.target = irrigationSettings.target;
+          if (safety.start(request, startNow, true, autonomous.continuing()) == garden::Result::Accepted) {
+            autonomous.pulseStarted();
             EventClock& clock = eventClocks[nextEventClock];
             nextEventClock = (nextEventClock + 1) % 8;
             clock.sequence = request.sequence;
@@ -363,6 +383,17 @@ void addEvent(JsonDocument& doc, const Snapshot& state) {
   finished["stopReason"] = garden::stopReasonName(event.reason);
 }
 
+void addIntervals(JsonDocument& doc, const garden::IrrigationSettings& values) {
+  JsonObject settings = doc["irrigationSettings"].to<JsonObject>();
+  settings["minimumMoisture"] = values.minimum;
+  settings["targetMoisture"] = values.target;
+  settings["automaticPulseMs"] = values.pulseMs;
+  settings["automaticRestMinutes"] = values.restMinutes;
+  settings["lastManualSeconds"] = lastManualSeconds;
+  settings["automaticMinutes"] = values.automaticMinutes;
+  settings["manualCooldownSeconds"] = values.manualCooldownSeconds;
+}
+
 void statusHandler() {
   if (!authorized()) return;
   const Snapshot state = snapshot();
@@ -388,6 +419,9 @@ void statusHandler() {
   pump["armed"] = state.armed;
   pump["armRemainingMs"] = state.armRemainingMs;
   pump["cooldownRemainingMs"] = state.cooldownMs;
+  pump["remainingMs"] = state.remainingMs;
+  pump["manualAvailable"] = state.manualAvailable;
+  if (settingsHealthy) addIntervals(doc, state.settings);
   pump["budgetUsedMs"] = state.budgetUsedMs;
   pump["budgetLimitMs"] = garden::kBudgetMaximumMs;
   pump["budgetWindowMs"] = 3600000;
@@ -426,7 +460,8 @@ void armHandler() {
   if (!readBody(input)) return;
   const bool connected = WiFi.status() == WL_CONNECTED;
   lockState();
-  const garden::Result result = safety.arm(millis(), connected);
+  const garden::Result result = reservingAuto ? garden::Result::Busy :
+                               safety.arm(millis(), connected);
   applyRelayLocked();
   unlockState();
   if (result != garden::Result::Accepted) { fail(resultStatus(result), garden::resultName(result)); return; }
@@ -446,6 +481,7 @@ void irrigationHandler() {
       !input["mode"].is<const char*>()) {
     fail(400, "invalid_request"); return;
   }
+  if (!settingsHealthy) { fail(503, "settings_storage_unavailable"); return; }
   const String mode = input["mode"].as<String>();
   if (mode != "manual" && mode != "automatic") { fail(400, "invalid_mode"); return; }
   if (mode == "automatic" && !MYGARDEN_AUTOMATIC_ENABLED) {
@@ -460,8 +496,46 @@ void irrigationHandler() {
   const bool connected = WiFi.status() == WL_CONNECTED;
   const int64_t startedWall = wallMillis();
   lockState();
-  const garden::Result result = safety.start(request, millis(), connected);
+  garden::Result result = safety.checkStart(request, millis(), connected);
+  if (result == garden::Result::Accepted && request.mode == garden::Mode::Automatic) {
+    if (request.minimum != irrigationSettings.minimum || request.target != irrigationSettings.target ||
+        request.durationMs > irrigationSettings.pulseMs) result = garden::Result::InvalidRequest;
+    else if (autoRest.pending(safety.currentEvent(), millis(), startedWall, irrigationSettings.restMs()))
+      result = garden::Result::Cooldown;
+  }
+  reservingCommand = result == garden::Result::Accepted;
+  applyRelayLocked();
+  unlockState();
+  // Persist only an explicit, validated change. Recheck interlocks after flash I/O.
+  const uint8_t seconds = request.durationMs / 1000;
+  const bool changedDuration = request.mode == garden::Mode::Manual && seconds != lastManualSeconds;
+  if (result == garden::Result::Accepted && (config::kAutomaticAllowed || changedDuration)) {
+    xSemaphoreTake(storageMutex, portMAX_DELAY);
+    const bool durationSaved = !changedDuration ||
+                               preferences.putUChar("manualSeconds", seconds) == sizeof(seconds);
+    const StoredWatering stored{2, startedWall > 0 ? startedWall + request.durationMs : 0};
+    const bool restSaved = !config::kAutomaticAllowed || (durationSaved &&
+                           preferences.putBytes("lastWater", &stored, sizeof(stored)) == sizeof(stored));
+    xSemaphoreGive(storageMutex);
+    if (durationSaved && changedDuration) lastManualSeconds = seconds;
+    if (!durationSaved || !restSaved) {
+      lockState();
+      reservingCommand = false;
+      unlockState();
+      fail(503, "settings_save_failed"); return;
+    }
+    if (config::kAutomaticAllowed) {
+      lockState();
+      autoRest.reserve(stored.startedUnixMs, millis());
+      unlockState();
+    }
+  }
+  const bool stillConnected = WiFi.status() == WL_CONNECTED;
+  lockState();
+  reservingCommand = false;
+  if (result == garden::Result::Accepted) result = safety.start(request, millis(), stillConnected);
   if (result == garden::Result::Accepted) {
+    autonomous.reset();
     EventClock& clock = eventClocks[nextEventClock];
     nextEventClock = (nextEventClock + 1) % 8;
     clock.sequence = request.sequence;
@@ -469,21 +543,6 @@ void irrigationHandler() {
   }
   applyRelayLocked();
   unlockState();
-  if (result == garden::Result::Accepted && config::kAutonomousEnabled) {
-    if (storageReady && startedWall > 0) {
-      const StoredWatering stored{1, startedWall};
-      xSemaphoreTake(storageMutex, portMAX_DELAY);
-      const bool saved = preferences.putBytes("lastWater", &stored, sizeof(stored)) ==
-                         sizeof(stored);
-      xSemaphoreGive(storageMutex);
-      lockState();
-      if (saved) lastWateringUnixMs = startedWall;
-      else autonomousStorageHealthy = false;
-      unlockState();
-    } else {
-      lockState(); autonomousStorageHealthy = false; unlockState();
-    }
-  }
   if (result != garden::Result::Accepted && result != garden::Result::Duplicate) {
     fail(resultStatus(result), garden::resultName(result)); return;
   }
@@ -522,6 +581,8 @@ void stopHandler() {
   JsonDocument input;
   if (!readBody(input)) return;
   lockState();
+  reservingAuto = false;
+  autonomous.reset();
   safety.stop(millis());
   safety.disarm(millis());
   applyRelayLocked();
@@ -559,6 +620,75 @@ void autonomyHandler() {
   JsonDocument doc;
   addIdentity(doc);
   doc["enabled"] = enabled;
+  sendJson(200, doc);
+}
+
+void intervalsHandler() {
+  JsonDocument input;
+  if (!readBody(input)) return;
+  if (!settingsHealthy) { fail(503, "settings_storage_unavailable"); return; }
+  if (!input["automaticMinutes"].is<uint32_t>() ||
+      !input["manualCooldownSeconds"].is<uint32_t>()) {
+    fail(400, "invalid_intervals"); return;
+  }
+  // Older v1 clients submit just the two intervals. Keep the other settings.
+  garden::IrrigationSettings next = irrigationSettings;
+  const bool hasProfile = input["minimumMoisture"].is<JsonVariant>() ||
+                          input["targetMoisture"].is<JsonVariant>() ||
+                          input["automaticPulseMs"].is<JsonVariant>() ||
+                          input["automaticRestMinutes"].is<JsonVariant>();
+  if (hasProfile) {
+    if (!input["minimumMoisture"].is<float>() || !input["targetMoisture"].is<float>() ||
+        !input["automaticPulseMs"].is<uint32_t>() || !input["automaticRestMinutes"].is<uint32_t>()) {
+      fail(400, "invalid_automatic_profile"); return;
+    }
+    next.minimum = input["minimumMoisture"];
+    next.target = input["targetMoisture"];
+    next.pulseMs = input["automaticPulseMs"];
+    next.restMinutes = input["automaticRestMinutes"];
+  }
+  next.automaticMinutes = input["automaticMinutes"];
+  next.manualCooldownSeconds = input["manualCooldownSeconds"];
+  if (!next.valid()) { fail(400, "invalid_intervals"); return; }
+
+  lockState();
+  const bool reschedule = next.automaticMinutes != irrigationSettings.automaticMinutes;
+  const bool profileChanged = next.minimum != irrigationSettings.minimum ||
+                              next.target != irrigationSettings.target ||
+                              next.pulseMs != irrigationSettings.pulseMs ||
+                              next.restMinutes != irrigationSettings.restMinutes;
+  const bool profileBusy = profileChanged && (safety.running() || reservingAuto);
+  const bool restLocked = next.restMinutes < irrigationSettings.restMinutes &&
+                          autoRest.pending(safety.currentEvent(), millis(), wallMillis(), irrigationSettings.restMs());
+  const bool changed = reschedule || profileChanged ||
+                       next.manualCooldownSeconds != irrigationSettings.manualCooldownSeconds;
+  // A shorter value must never reach flash while it could shorten an existing
+  // rest after a reset. The HTTP server serializes this handler with manual starts.
+  const bool blocked = next.manualCooldownSeconds < irrigationSettings.manualCooldownSeconds &&
+                       (safety.running() || safety.cooldownRemainingMs(millis()) || reservingAuto);
+  settingsChanging = changed && !blocked && !profileBusy && !restLocked;
+  unlockState();
+  if (profileBusy) { fail(409, "automatic_profile_busy"); return; }
+  if (restLocked) { fail(409, "automatic_rest_locked"); return; }
+  if (blocked) { fail(409, "cooldown_locked"); return; }
+  if (changed) {
+    xSemaphoreTake(storageMutex, portMAX_DELAY);
+    const bool saved = garden::saveIntervals(preferences, next);
+    xSemaphoreGive(storageMutex);
+    lockState();
+    settingsChanging = false;
+    if (saved) {
+      if (profileChanged) autonomous.reset();
+      irrigationSettings = next;
+      safety.setManualCooldown(next.manualCooldownSeconds);
+      if (reschedule) evaluationTimer.restart(millis());
+    }
+    unlockState();
+    if (!saved) { fail(503, "settings_save_failed"); return; }
+  }
+  JsonDocument doc;
+  addIdentity(doc);
+  addIntervals(doc, next);
   sendJson(200, doc);
 }
 
@@ -608,6 +738,7 @@ void registerRoutes() {
   server.on("/api/v1/status", HTTP_GET, statusHandler);
   server.on("/api/v1/reading", HTTP_GET, readingHandler);
   server.on("/api/v1/calibration", HTTP_PUT, calibrationHandler);
+  server.on("/api/v1/irrigation/settings", HTTP_PUT, intervalsHandler);
   server.on("/api/v1/arm", HTTP_POST, armHandler);
   server.on("/api/v1/irrigation", HTTP_POST, irrigationHandler);
   server.on("/api/v1/irrigation", HTTP_GET, eventHandler);
@@ -653,14 +784,27 @@ void setup() {
   snprintf(bootId, sizeof(bootId), "%08lx%08lx%08lx%08lx", static_cast<unsigned long>(esp_random()),
            static_cast<unsigned long>(esp_random()), static_cast<unsigned long>(esp_random()), static_cast<unsigned long>(esp_random()));
   storageReady = preferences.begin("mygarden", false);
-  autonomousStorageHealthy = storageReady;
+  irrigationSettings.minimum = config::kAutonomousMinimum;
+  irrigationSettings.target = config::kAutonomousTarget;
+  irrigationSettings.pulseMs = config::kAutonomousPulseMs;
+  settingsHealthy = storageReady && garden::loadIntervals(preferences, irrigationSettings);
+  if (settingsHealthy && preferences.isKey("manualSeconds")) {
+    lastManualSeconds = preferences.getUChar("manualSeconds", 0);
+    settingsHealthy = lastManualSeconds >= 1 && lastManualSeconds <= 10;
+  }
+  safety.setManualCooldown(irrigationSettings.manualCooldownSeconds);
+  safety.beginBootRest(millis());
+  evaluationTimer.restart(millis());
+  autonomousStorageHealthy = settingsHealthy;
   if (storageReady) autonomyRequested = preferences.getBool("autonomy", true);
   if (storageReady && preferences.getBytesLength("lastWater") > 0) {
     StoredWatering stored{};
     if (preferences.getBytesLength("lastWater") == sizeof(stored) &&
         preferences.getBytes("lastWater", &stored, sizeof(stored)) == sizeof(stored) &&
-        stored.version == 1 && stored.startedUnixMs > 0) {
-      lastWateringUnixMs = stored.startedUnixMs;
+        (stored.version == 1 || stored.version == 2) && stored.startedUnixMs >= 0) {
+      int64_t endBound = stored.startedUnixMs;
+      if (stored.version == 1 && endBound > 0) endBound += garden::kMaximumPulseMs;
+      autoRest.reserve(endBound, millis());
     } else autonomousStorageHealthy = false;
   }
   if (storageReady && preferences.getBytesLength("calibration") == sizeof(StoredCalibration)) {

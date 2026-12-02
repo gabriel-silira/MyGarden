@@ -29,6 +29,81 @@ class DeviceLink {
   );
 }
 
+typedef AutomaticProfile = ({
+  double minimum,
+  double target,
+  int pulseMs,
+  int restMinutes,
+});
+
+String formatMoisture(double percent) => percent == percent.roundToDouble()
+    ? percent.toInt().toString()
+    : percent.toString().replaceAll('.', ',');
+
+String formatPulse(int ms) => (ms / 1000)
+    .toStringAsFixed(3)
+    .replaceFirst(RegExp(r'\.?0+$'), '')
+    .replaceAll('.', ',');
+
+typedef IrrigationIntervals = ({
+  AutomaticProfile? automatic,
+  int automaticMinutes,
+  int manualCooldownSeconds,
+});
+
+IrrigationIntervals? parseIntervals(Object? data) {
+  if (data is! Map<String, dynamic>) return null;
+  final minutes = data['automaticMinutes'];
+  final seconds = data['manualCooldownSeconds'];
+  if (minutes is! int ||
+      minutes < 1 ||
+      minutes > 1440 ||
+      seconds is! int ||
+      seconds < 5 ||
+      seconds > 300 ||
+      seconds % 5 != 0) {
+    return null;
+  }
+  AutomaticProfile? profile;
+  if ([
+    'minimumMoisture',
+    'targetMoisture',
+    'automaticPulseMs',
+    'automaticRestMinutes',
+  ].any(data.containsKey)) {
+    final minimum = data['minimumMoisture'];
+    final target = data['targetMoisture'];
+    final pulse = data['automaticPulseMs'];
+    final rest = data['automaticRestMinutes'];
+    if (minimum is! num ||
+        target is! num ||
+        !minimum.isFinite ||
+        !target.isFinite ||
+        minimum < 0 ||
+        minimum >= target ||
+        target > 100 ||
+        pulse is! int ||
+        pulse < 100 ||
+        pulse > 30000 ||
+        rest is! int ||
+        rest < 1 ||
+        rest > 1440) {
+      return null;
+    }
+    profile = (
+      minimum: minimum.toDouble(),
+      target: target.toDouble(),
+      pulseMs: pulse,
+      restMinutes: rest,
+    );
+  }
+  return (
+    automaticMinutes: minutes,
+    manualCooldownSeconds: seconds,
+    automatic: profile,
+  );
+}
+
 class DeviceSnapshot {
   const DeviceSnapshot({
     required this.bootId,
@@ -46,7 +121,27 @@ class DeviceSnapshot {
     required this.cooldownMs,
     required this.command,
     required this.event,
+    this.intervals,
+    this.manualAvailable = false,
+    this.remainingMs = 0,
+    this.maxManualSeconds = 5,
+    this.lastManualSeconds = 5,
+    this.budgetRemainingMs,
   });
+  final IrrigationIntervals? intervals;
+  final bool manualAvailable;
+  final int remainingMs, maxManualSeconds, lastManualSeconds;
+  final int? budgetRemainingMs;
+  bool canWater(int seconds) =>
+      manualAvailable &&
+      !running &&
+      sampleValid &&
+      calibrated &&
+      moisture != null &&
+      cooldownMs == 0 &&
+      seconds >= 1 &&
+      seconds <= maxManualSeconds &&
+      (budgetRemainingMs == null || budgetRemainingMs! >= seconds * 1000);
   final String bootId, deviceId, plantId;
   final double? moisture;
   final bool sampleValid,
@@ -72,6 +167,27 @@ class DeviceSnapshot {
       sampleValid: sample['valid'] == true,
       calibrated: sample['calibrated'] == true,
       sampledAt: DateTime.tryParse(reading?['timestamp'] as String? ?? ''),
+      intervals: parseIntervals(json['irrigationSettings']),
+      lastManualSeconds:
+          ((json['irrigationSettings']?['lastManualSeconds'] as int?) ?? 5)
+              .clamp(1, 10),
+      manualAvailable:
+          pump['state'] == 'idle' &&
+          pump['hardwareEnabled'] != false &&
+          (pump['manualAvailable'] == true ||
+              (!pump.containsKey('manualAvailable') &&
+                  !json.containsKey('irrigationSettings'))),
+      remainingMs:
+          (pump['remainingMs'] as int?) ??
+          (((json['command']?['requestedDurationMs'] as int?) ?? 0) -
+                  ((json['command']?['actualDurationMs'] as int?) ?? 0))
+              .clamp(0, 30000),
+      maxManualSeconds: (((pump['maxManualPulseMs'] as int?) ?? 5000) ~/ 1000)
+          .clamp(1, 10),
+      budgetRemainingMs:
+          pump['budgetLimitMs'] is int && pump['budgetUsedMs'] is int
+          ? (pump['budgetLimitMs'] as int) - (pump['budgetUsedMs'] as int)
+          : null,
       running: pump['state'] == 'running',
       armed: pump['armed'] == true,
       autonomous: capabilities['autonomousIrrigation'] == true,
@@ -131,7 +247,12 @@ class Esp32Device extends ChangeNotifier {
   String? error;
   bool loading = false;
   bool controlling = false;
+  bool _stopping = false;
+  bool get canStop =>
+      snapshot != null && !_stopping && (!controlling || snapshot!.running);
   Timer? _timer;
+  int _revision = 0;
+  bool _disposed = false;
 
   bool isBoundTo(String? plantId) => link != null && link!.plantId == plantId;
   Uri _uri(DeviceLink target, String path, [Map<String, String>? query]) =>
@@ -166,6 +287,15 @@ class Esp32Device extends ChangeNotifier {
             'Esta planta não corresponde à configurada no ESP32.',
           'boot_changed' =>
             'O ESP32 reiniciou. Atualize o estado e tente novamente.',
+          'automatic_profile_busy' =>
+            'Aguarde o fim do pulso para alterar a rega automática.',
+          'automatic_rest_locked' => 'Aguarde o fim do descanso automático atual para reduzir sua duração.',
+          'invalid_automatic_profile' =>
+            'Confira os limites de umidade e os tempos da rega automática.',
+          'cooldown_locked' =>
+            'Aguarde o descanso atual terminar para reduzir a espera.',
+          'settings_save_failed' || 'settings_storage_unavailable' =>
+            'O ESP32 não confirmou a gravação na memória.',
           'cooldown' => 'A bomba está no período de descanso.',
           'budget_exceeded' => 'Limite de funcionamento por hora atingido.',
           'sensor_invalid' || 'sensor_stale' || 'not_calibrated' =>
@@ -225,6 +355,9 @@ class Esp32Device extends ChangeNotifier {
     required String token,
     required String plantId,
   }) async {
+    if (controlling) {
+      throw const GardenException('busy', 'Aguarde a operação em andamento.');
+    }
     final cleanHost = host.trim();
     final cleanToken = token.trim();
     final parsed = Uri.tryParse('http://$cleanHost');
@@ -239,6 +372,8 @@ class Esp32Device extends ChangeNotifier {
         'Informe o IP do ESP32 e o token configurado no firmware.',
       );
     }
+    ++_revision;
+    controlling = true;
     loading = true;
     notifyListeners();
     try {
@@ -262,14 +397,20 @@ class Esp32Device extends ChangeNotifier {
       link = confirmed;
       snapshot = first;
       error = null;
-      _startPolling();
     } finally {
+      controlling = false;
       loading = false;
+      _startPolling();
       notifyListeners();
     }
   }
 
   Future<void> disconnect() async {
+    if (controlling) {
+      throw const GardenException('busy', 'Aguarde o comando em andamento.');
+    }
+    ++_revision;
+    loading = false;
     _timer?.cancel();
     await _preferences.remove(_storageKey);
     link = null;
@@ -280,133 +421,198 @@ class Esp32Device extends ChangeNotifier {
 
   void _startPolling() {
     _timer?.cancel();
-    _timer = Timer.periodic(const Duration(seconds: 5), (_) {
-      if (!controlling) unawaited(refresh());
-    });
+    if (_disposed || link == null) return;
+    final active = snapshot?.running == true || (snapshot?.cooldownMs ?? 0) > 0;
+    _timer = Timer(
+      active ? const Duration(milliseconds: 500) : const Duration(seconds: 5),
+      () => unawaited(refresh()),
+    );
   }
 
   Future<void> refresh() async {
     final target = link;
-    if (target == null || loading || controlling) return;
+    if (target == null || loading || controlling || _disposed) return;
+    final revision = _revision;
     loading = true;
     try {
-      snapshot = await _fetch(target);
-      error = null;
+      final current = await _fetch(target);
+      if (revision == _revision && link == target) {
+        snapshot = current;
+        error = null;
+      }
     } catch (e) {
-      error = e is GardenException ? e.message : 'Falha ao ler o ESP32.';
+      if (revision == _revision && link == target) {
+        snapshot = null;
+        error = e is GardenException ? e.message : 'Falha ao ler o ESP32.';
+      }
     } finally {
-      loading = false;
-      notifyListeners();
+      if (!_disposed && revision == _revision) {
+        loading = false;
+        _startPolling();
+        notifyListeners();
+      }
     }
   }
 
-  Future<void> water({required int seconds, required double target}) async {
+  // Only reads resume on reconnect. A failed write is never queued or replayed.
+  Future<void> _command(
+    Future<void> Function(DeviceLink, DeviceSnapshot) send, {
+    bool stopRunning = false,
+  }) async {
     final device = link;
-    if (device == null || controlling || seconds < 1 || seconds > 5) return;
+    final state = snapshot;
+    if (device == null ||
+        state == null ||
+        (controlling && !(stopRunning && state.running)) ||
+        _disposed) {
+      throw const GardenException('unavailable', 'O ESP32 está indisponível.');
+    }
+    final revision = ++_revision;
+    loading = false;
+    _timer?.cancel();
     controlling = true;
     error = null;
     notifyListeners();
     try {
-      final before = await _fetch(device);
-      if (before.moisture == null ||
-          !before.sampleValid ||
-          !before.calibrated ||
-          before.running ||
-          before.lastSequence >= 0xffffffff) {
+      await send(device, state);
+      final current = await _fetch(device);
+      if (current.bootId != state.bootId) {
         throw const GardenException(
-          'not_ready',
-          'Bomba ou leitura do sensor indisponível. Atualize e confira o estado.',
+          'boot_changed',
+          'O ESP32 reiniciou durante o comando.',
         );
       }
-      final identity = {'bootId': before.bootId, 'plantId': device.plantId};
-      await _send(device, 'POST', 'arm', body: identity);
-      final sequence = before.lastSequence + 1;
-      await _send(
-        device,
-        'POST',
-        'irrigation',
-        body: {
-          ...identity,
-          'sequence': sequence,
-          'mode': 'manual',
-          'durationMs': seconds * 1000,
-          'minimum': 35,
-          'target': target,
-        },
-      );
-      for (var i = 0; i < 16; i++) {
-        await Future<void>.delayed(const Duration(milliseconds: 500));
-        final current = await _fetch(device);
-        snapshot = current;
-        notifyListeners();
-        if (current.command?['sequence'] == sequence &&
-            current.command?['state'] == 'finished') {
-          return;
-        }
-      }
-      throw const GardenException(
-        'result_unknown',
-        'O resultado não foi confirmado. Confira o estado antes de tentar novamente.',
-      );
+      if (revision == _revision) snapshot = current;
     } catch (e) {
-      error = e is GardenException
-          ? e.message
-          : 'Não foi possível controlar o ESP32.';
+      if (revision == _revision) {
+        snapshot = null;
+        error = e is GardenException
+            ? e.message
+            : 'O ESP32 não confirmou a operação.';
+      }
       rethrow;
     } finally {
-      controlling = false;
-      notifyListeners();
-      await refresh();
+      if (!_disposed && revision == _revision) {
+        controlling = false;
+        _startPolling();
+        notifyListeners();
+      }
     }
   }
+
+  Map<String, String> _identity(DeviceSnapshot state) => {
+    'bootId': state.bootId,
+    'plantId': state.plantId,
+  };
+
+  Future<void> water({required int seconds, required double target}) =>
+      _command((device, state) async {
+        if (!state.canWater(seconds)) {
+          throw const GardenException(
+            'not_ready',
+            'Aguarde a liberação da rega pelo ESP32.',
+          );
+        }
+        final before = await _fetch(device);
+        if (before.bootId != state.bootId ||
+            !before.canWater(seconds) ||
+            before.lastSequence >= 0xffffffff) {
+          throw const GardenException(
+            'not_ready',
+            'Atualize o estado antes de regar.',
+          );
+        }
+        final identity = _identity(before);
+        await _send(device, 'POST', 'arm', body: identity);
+        final sequence = before.lastSequence + 1;
+        final ack = await _send(
+          device,
+          'POST',
+          'irrigation',
+          body: {
+            ...identity,
+            'sequence': sequence,
+            'mode': 'manual',
+            'durationMs': seconds * 1000,
+            'minimum': 35,
+            'target': target,
+          },
+        );
+        if (ack['bootId'] != before.bootId ||
+            ack['deviceId'] != device.deviceId ||
+            ack['plantId'] != device.plantId ||
+            ack['command']?['sequence'] != sequence ||
+            ack['command']?['requestedDurationMs'] != seconds * 1000) {
+          throw const GardenException(
+            'unknown',
+            'Acionamento não confirmado pelo ESP32.',
+          );
+        }
+      });
 
   Future<void> stop() async {
-    final device = link;
-    if (device == null) return;
+    if (!canStop) return;
+    _stopping = true;
     try {
-      final current = await _fetch(device);
-      await _send(
-        device,
-        'POST',
-        'irrigation/stop',
-        body: {'bootId': current.bootId, 'plantId': device.plantId},
-      );
-      snapshot = await _fetch(device);
-      error = null;
-    } catch (e) {
-      error = e is GardenException ? e.message : 'Parada não confirmada.';
+      await _command((device, state) async {
+        await _send(device, 'POST', 'irrigation/stop', body: _identity(state));
+      }, stopRunning: true);
+    } on Exception {
+      // The device panel displays the communication error and polls status.
+    } finally {
+      _stopping = false;
+      if (!_disposed) notifyListeners();
     }
-    notifyListeners();
   }
 
+  Future<void> saveIntervals(IrrigationIntervals values) =>
+      _command((device, state) async {
+        final ack = await _send(
+          device,
+          'PUT',
+          'irrigation/settings',
+          body: {
+            ..._identity(state),
+            if (values.automatic case final profile?) ...{
+              'minimumMoisture': profile.minimum,
+              'targetMoisture': profile.target,
+              'automaticPulseMs': profile.pulseMs,
+              'automaticRestMinutes': profile.restMinutes,
+            },
+            'automaticMinutes': values.automaticMinutes,
+            'manualCooldownSeconds': values.manualCooldownSeconds,
+          },
+        );
+        if (ack['deviceId'] != device.deviceId ||
+            ack['bootId'] != state.bootId ||
+            ack['plantId'] != state.plantId ||
+            parseIntervals(ack['irrigationSettings']) != values) {
+          throw const GardenException(
+            'unknown',
+            'Gravação não confirmada pelo ESP32.',
+          );
+        }
+      });
+
   Future<void> setAutonomy(bool enabled) async {
-    final device = link;
-    if (device == null) return;
     try {
-      final current = await _fetch(device);
-      await _send(
-        device,
-        'POST',
-        'autonomy',
-        body: {
-          'bootId': current.bootId,
-          'plantId': device.plantId,
-          'enabled': enabled,
-        },
-      );
-      snapshot = await _fetch(device);
-      error = null;
-    } catch (e) {
-      error = e is GardenException
-          ? e.message
-          : 'Não foi possível mudar a rega automática.';
+      await _command((device, state) async {
+        await _send(
+          device,
+          'POST',
+          'autonomy',
+          body: {..._identity(state), 'enabled': enabled},
+        );
+      });
+    } on Exception {
+      // The device panel displays the error.
     }
-    notifyListeners();
   }
 
   @override
   void dispose() {
     _timer?.cancel();
+    _disposed = true;
     _client.close();
     super.dispose();
   }

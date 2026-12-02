@@ -25,6 +25,7 @@ O `WebServer` é síncrono e atende um cliente por vez. Clientes lentos ou grand
 | `GET /reading` | Última leitura ou ausência explícita de leitura utilizável |
 | `PUT /calibration` | Salvar referências do ADC em NVS |
 | `POST /arm` | Autorizar comandos temporariamente, por cinco minutos |
+| `PUT /irrigation/settings` | Validar e persistir os dois intervalos em uma única gravação |
 | `POST /irrigation` | Solicitar pulso manual ou avaliação automática |
 | `GET /irrigation?sequence=N` | Consultar execução sem acioná-la novamente |
 | `POST /irrigation/stop` | Desligar e desarmar, de forma idempotente |
@@ -41,7 +42,8 @@ Respostas de sucesso incluem `apiVersion`, `firmwareVersion`, `deviceId`, `bootI
 | `connection`, `ip`, `hostname` | Estado Wi-Fi e endereço local |
 | `lastAcceptedSequence` | Maior sequência aceita neste boot; não é contador persistente |
 | `capabilities` | Solo disponível, temperatura ausente, uma planta, `autonomousIrrigation` conforme configuração e armazenamento, opção automática e ausência de histórico persistente |
-| `pump` | `state`, `hardwareEnabled`, `polarityConfirmed`, `feedbackAvailable`, `armed`, `armRemainingMs`, `cooldownRemainingMs`, `budgetUsedMs`, `budgetLimitMs`, `budgetWindowMs`, `maxPulseMs`, `maxManualPulseMs` |
+| `pump` | `state`, `hardwareEnabled`, `polarityConfirmed`, `feedbackAvailable`, `armed`, `armRemainingMs`, `remainingMs`, `manualAvailable`, `cooldownRemainingMs`, `budgetUsedMs`, `budgetLimitMs`, `budgetWindowMs`, `maxPulseMs`, `maxManualPulseMs` |
+| `irrigationSettings` | Intervalos confirmados em NVS ou padrões no primeiro uso. Ausente se o armazenamento estiver indisponível |
 | `calibration` | `confirmed`, `storageReady` e referências `dryRaw`/`wetRaw` quando válidas |
 | `sample`, `reading` | Diagnóstico e leitura descritos abaixo |
 | `command`, `event` | Último comando aceito e eventual evento final; ambos nulos antes do primeiro comando |
@@ -53,7 +55,7 @@ Respostas de sucesso incluem `apiVersion`, `firmwareVersion`, `deviceId`, `bootI
 ```json
 {
   "apiVersion": 1,
-  "firmwareVersion": "0.2.2",
+  "firmwareVersion": "0.4.0",
   "deviceId": "identificador-do-esp32",
   "bootId": "boot-id-atual",
   "plantId": "id-do-cadastro-vinculado",
@@ -123,6 +125,29 @@ Validade de cinco minutos para comandos do cliente. Apresentar o estado devolvid
 
 A resposta `200` inclui `armed: true` e `armRemainingMs`. Armamento exige hardware habilitado, rede e amostra válida/calibrada/recente; não é aceito durante uma execução. Uma nova ação explícita de armar, em repouso, renova o prazo.
 
+### Intervalos de irrigação
+
+`PUT /irrigation/settings` usa o mesmo token, `bootId` e `plantId` dos demais comandos.
+
+```json
+{"bootId":"boot-id-atual","plantId":"mint","automaticMinutes":90,"manualCooldownSeconds":45,"minimumMoisture":35,"targetMoisture":65,"automaticPulseMs":8000,"automaticRestMinutes":20}
+```
+
+| Campo | Padrão | Faixa |
+|---|---|---|
+| `automaticMinutes` | 1 minuto | 1 a 1440 minutos |
+| `manualCooldownSeconds` | 60 segundos | 5 a 300 segundos, múltiplos de 5 |
+| `minimumMoisture` | 35% | 0 a menos que o alvo |
+| `targetMoisture` | 65% | Maior que o mínimo, até 100% |
+| `automaticPulseMs` | 30000 ms | Inteiro de 100 a 30000 ms |
+| `automaticRestMinutes` | 15 minutos | Inteiro de 1 a 1440 minutos |
+
+Envie os quatro campos de automação juntos. Clientes antigos podem omitir o grupo para editar somente os intervalos. O firmware migra o registro da versão 0.3.0 preservando os intervalos e usa os padrões da compilação para os novos valores. Alterar o perfil durante um pulso retorna `409 automatic_profile_busy`. Reduzir um descanso ainda vigente retorna `409 automatic_rest_locked`.
+
+O retorno HTTP 200 inclui a identidade e `"irrigationSettings":{"automaticMinutes":90,"manualCooldownSeconds":45,"minimumMoisture":35,"targetMoisture":65,"automaticPulseMs":8000,"automaticRestMinutes":20,"lastManualSeconds":5}`. O campo de leitura `lastManualSeconds` é atualizado por uma solicitação manual válida de duração diferente, antes do acionamento e com nova verificação dos intertravamentos. O padrão é 5 segundos. A confirmação ocorre após gravar o conjunto de ajustes em NVS. Reenviar os mesmos valores poupa a flash. O GET de status devolve o mesmo objeto na conexão e após reiniciar. Alterar o intervalo automático reinicia o prazo da próxima avaliação. A amostragem continua a cada 500 ms e as proteções de solo seco e descanso continuam ativas.
+
+`pump.remainingMs` informa o tempo até o limite do pulso atual. `pump.cooldownRemainingMs` informa a espera manual após desligamento. `pump.manualAvailable` exige repouso, sensor válido/calibrado/recente, hardware habilitado, intervalo vencido e orçamento para pelo menos 1 s. O cliente verifica também o orçamento para a duração escolhida. Novos comandos sempre passam por validação no ESP32.
+
 ### Solicitação de irrigação
 
 `POST /irrigation`:
@@ -133,7 +158,7 @@ A resposta `200` inclui `armed: true` e `armRemainingMs`. Armamento exige hardwa
   "plantId": "id-do-cadastro-vinculado",
   "sequence": 1,
   "mode": "manual",
-  "durationMs": 500,
+  "durationMs": 5000,
   "minimum": 35,
   "target": 65
 }
@@ -147,10 +172,10 @@ O exemplo mostra um pulso curto e limites demonstrativos; **não recomenda dura�
 | `plantId` | Única planta configurada |
 | `sequence` | Inteiro sem sinal de 32 bits, maior que zero; crescente por `bootId` |
 | `mode` | `manual` ou `automatic` |
-| `durationMs` | Inteiro de 100 a 5000 ms em `manual`, ou até 30000 ms em `automatic` |
+| `durationMs` | 1000 a 10000 ms em múltiplos de 1000 no manual. Automático aceita de 100 a 30000 ms |
 | `minimum`, `target` | Escala 0–100, mínimo menor que alvo |
 
-Configuração, calibração, armamento, rede, sensor, tempos e intervalo são verificados no dispositivo. Um pulso manual pode ser pedido mesmo quando a umidade está acima do alvo; continua limitado a 5 segundos, com intervalo de 60 segundos e orçamento por hora. Automático enviado pela API exige `MYGARDEN_AUTOMATIC_ENABLED=1` e umidade abaixo do mínimo; `MYGARDEN_AUTONOMOUS_ENABLED` habilita apenas a decisão local. A decisão pode ser negada mesmo se o app habilitou o botão.
+Configuração, calibração, armamento, rede, sensor, tempos e intervalo são verificados no dispositivo. Um pulso manual pode ser pedido mesmo quando a umidade está acima do alvo; continua limitado a 10 segundos, com intervalo manual configurado e orçamento por hora. Automático enviado pela API exige `MYGARDEN_AUTOMATIC_ENABLED=1` e umidade abaixo do mínimo; `MYGARDEN_AUTONOMOUS_ENABLED` habilita apenas a decisão local. A decisão pode ser negada mesmo se o app habilitou o botão.
 
 - `202 Accepted`: comando aceito; **não significa conclusão**.
 - `200 OK` para repetição reconhecida: estado do comando conhecido, sem novo acionamento.
@@ -178,7 +203,7 @@ O evento final tem esta estrutura:
   "plantId": "id-do-cadastro-vinculado",
   "timestamp": "2026-11-18T15:00:00.500Z",
   "mode": "manual",
-  "durationMicroseconds": 500000,
+  "durationMicroseconds": 5000000,
   "source": "device",
   "timestampSource": "device_sntp",
   "stopReason": "duration_elapsed"
@@ -214,24 +239,24 @@ Erros têm o formato `{"error":{"code":"codigo"},"bootId":"boot-id-atual"}`. Nã
 
 | HTTP | Códigos |
 |---|---|
-| 400 | `invalid_body`, `invalid_json`, `invalid_request`, `invalid_mode`, `invalid_sequence`, `invalid_calibration` |
+| 400 | `invalid_body`, `invalid_json`, `invalid_request`, `invalid_mode`, `invalid_sequence`, `invalid_calibration`, `invalid_intervals` |
 | 401 | `unauthorized` |
 | 403 | `origin_not_allowed` |
 | 404 | `not_found`, `event_not_retained` |
-| 409 | `boot_changed`, `plant_mismatch`, `conflict`, `stale_sequence`, `automatic_disabled`, `not_armed`, `sensor_invalid`, `sensor_stale`, `not_calibrated`, `busy`, `target_reached`, `not_dry` |
+| 409 | `boot_changed`, `plant_mismatch`, `conflict`, `stale_sequence`, `automatic_disabled`, `not_armed`, `sensor_invalid`, `sensor_stale`, `not_calibrated`, `busy`, `target_reached`, `not_dry`, `cooldown_locked` |
 | 413 | `body_too_large` |
 | 415 | `json_required` |
 | 429 | `cooldown`, `budget_exceeded` |
-| 503 | `device_not_configured`, `hardware_disabled`, `network_lost`, `calibration_storage_unavailable`, `calibration_save_failed`, `autonomy_unavailable`, `autonomy_save_failed` |
+| 503 | `device_not_configured`, `hardware_disabled`, `network_lost`, `calibration_storage_unavailable`, `calibration_save_failed`, `autonomy_unavailable`, `autonomy_save_failed`, `settings_storage_unavailable`, `settings_save_failed` |
 
 `conflict` significa sequência retida com corpo de comando diferente. `stale_sequence` significa sequência não retida que é menor ou igual à maior aceita. As verificações de autenticação/origem/JSON/identidade podem rejeitar a chamada antes da política da bomba.
 
-Para `cooldown` e `budget_exceeded`, consulte o status; não há `Retry-After` nem estimativa de liberação do orçamento na resposta de erro. O orçamento considera integralmente cada pulso concluído dentro da última hora, mais tempo de execução atual, de maneira conservadora nos limites da janela. Intervalo curto, orçamento e eventos não sobrevivem a reset; calibração e início da última rega ficam em NVS. O descanso autônomo de 15 minutos depende do horário sincronizado e permanece após reset.
+Para `cooldown` e `budget_exceeded`, consulte o status; não há `Retry-After` nem estimativa de liberação do orçamento na resposta de erro. O controlador também recusa um pulso quando os 64 registros do orçamento ainda estão ocupados, para preservar toda a janela. O orçamento considera integralmente cada pulso concluído dentro da última hora, mais tempo de execução atual, de maneira conservadora nos limites da janela. Após reset, o dispositivo cumpre toda a espera manual confirmada em NVS. O orçamento e o cache de eventos recomeçam em RAM. O ESP32 reserva o descanso autônomo antes de ligar o relé. Se uma rega manual ocorreu sem relógio sincronizado, exige o descanso configurado em tempo de atividade contínua antes da próxima rega autônoma e volta a contar após reset. A decisão autônoma continua exigindo relógio sincronizado.
 
 ## Semântica de integração
 
 - Firmware decide prontidão e parada. Timer no celular não substitui o limite local.
-- `automatic` é intenção avaliada quando enviada. Com `MYGARDEN_AUTONOMOUS_ENABLED=1`, o ESP32 também pode iniciar rega sozinho após 30 segundos de solo seco, respeitando o descanso persistido de 15 minutos. Não há programação diária.
+- `automatic` é intenção avaliada quando enviada. Com `MYGARDEN_AUTONOMOUS_ENABLED=1`, o ESP32 também pode iniciar rega sozinho após 30 segundos de solo seco, respeitando o descanso configurado após cada pulso. Não há programação diária.
 - Cache de oito comandos não é histórico permanente. O app deve importar eventos localmente, com IDs estáveis e sem duplicação.
 - Não há séries demonstrativas. `GardenRepository.history()` físico pode retornar lista vazia inicialmente.
 - O adaptador deve preservar estados e metadados do envelope necessários para explicar indisponibilidade, horário e duração efetiva, sem fabricar campos para satisfazer modelos atuais.

@@ -1,5 +1,7 @@
 #include "GardenSafety.h"
 
+#include "IrrigationStorage.h"
+#include <cstring>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
@@ -322,22 +324,22 @@ void replayAndHistoryTests() {
   SafetyController history(true);
   uint32_t now = 0;
   for (uint32_t sequence = 1; sequence <= 9; ++sequence) {
-    completedPulse(history, sequence, now, 100);
-    now += 60100;
+    completedPulse(history, sequence, now, 1000);
+    now += 61000;
   }
   CHECK(history.findEvent(1) == nullptr);
   CHECK(history.findEvent(2) != nullptr);
   CHECK(history.findEvent(9) != nullptr);
-  CHECK(history.start(request(1, 100), now, true) == Result::StaleSequence);
-  CHECK(history.start(request(9, 100), now, true) == Result::Duplicate);
+  CHECK(history.start(request(1, 1000), now, true) == Result::StaleSequence);
+  CHECK(history.start(request(9, 1000), now, true) == Result::Duplicate);
   CHECK(!history.running());
   CHECK(history.lastAcceptedSequence() == 9);
 
   SafetyController exhausted(true);
   ready(exhausted);
-  CHECK(exhausted.start(request(UINT32_MAX, 100), 0, true) == Result::Accepted);
-  exhausted.tick(100, true);
-  CHECK(exhausted.start(request(1), 200, true) == Result::StaleSequence);
+  CHECK(exhausted.start(request(UINT32_MAX, 1000), 0, true) == Result::Accepted);
+  exhausted.tick(1000, true);
+  CHECK(exhausted.start(request(1), 1100, true) == Result::StaleSequence);
 }
 
 void budgetTests() {
@@ -349,7 +351,7 @@ void budgetTests() {
   }
   ready(controller, now);
   CHECK(controller.budgetUsedMs(now) == 120000);
-  CHECK(controller.start(request(25, 100), now, true) == Result::BudgetExceeded);
+  CHECK(controller.start(request(25, 1000), now, true) == Result::BudgetExceeded);
   CHECK(!controller.running());
   // Only the oldest pulse expires at this boundary. Conservative charging of
   // entire pulses still protects the next reservation.
@@ -389,36 +391,171 @@ void wraparoundTests() {
   CHECK(lease.armRemainingMs(armAt + kArmLeaseMs) == 0);
 }
 
+struct MemoryStorage {
+  StoredIntervals blob{};
+  size_t length = 0;
+  bool writable = true;
+  bool isKey(const char*) { return length != 0; }
+  size_t getBytesLength(const char*) { return length; }
+  size_t getBytes(const char*, void* out, size_t size) {
+    if (length != size) return 0;
+    std::memcpy(out, &blob, size);
+    return size;
+  }
+  size_t putBytes(const char*, const void* in, size_t size) {
+    if (!writable || size != sizeof(blob)) return 0;
+    std::memcpy(&blob, in, size);
+    return length = size;
+  }
+};
+
+void persistenceTests() {
+  MemoryStorage storage;
+  IrrigationSettings settings;
+  CHECK(loadIntervals(storage, settings));
+  settings.automaticMinutes = 125;
+  settings.manualCooldownSeconds = 180;
+  settings.minimum = 27;
+  settings.target = 74;
+  settings.pulseMs = 7300;
+  settings.restMinutes = 90;
+  CHECK(saveIntervals(storage, settings));
+  IrrigationSettings afterReset;
+  CHECK(loadIntervals(storage, afterReset));
+  CHECK(afterReset.automaticMinutes == 125 && afterReset.manualCooldownSeconds == 180);
+  CHECK(afterReset.minimum == 27 && afterReset.target == 74 &&
+        afterReset.pulseMs == 7300 && afterReset.restMinutes == 90);
+  SafetyController restarted(true);
+  restarted.setManualCooldown(afterReset.manualCooldownSeconds);
+  restarted.beginBootRest(100);
+  CHECK(restarted.cooldownRemainingMs(101) == 179999);
+  storage.writable = false;
+  settings.manualCooldownSeconds = 5;
+  CHECK(!saveIntervals(storage, settings));
+  CHECK(loadIntervals(storage, afterReset) && afterReset.manualCooldownSeconds == 180);
+  MemoryStorage legacy;
+  legacy.blob.version = 1;
+  legacy.blob.values.automaticMinutes = 12;
+  legacy.blob.values.manualCooldownSeconds = 45;
+  legacy.length = 3 * sizeof(uint32_t);
+  IrrigationSettings upgraded;
+  CHECK(loadIntervals(legacy, upgraded));
+  CHECK(upgraded.automaticMinutes == 12 && upgraded.manualCooldownSeconds == 45 &&
+        upgraded.minimum == 35 && upgraded.target == 65 && upgraded.restMinutes == 15);
+  upgraded.minimum = 65;
+  CHECK(!upgraded.valid());
+  upgraded.minimum = 35;
+  upgraded.pulseMs = 30001;
+  CHECK(!upgraded.valid());
+  upgraded.pulseMs = 100;
+  upgraded.restMinutes = 1441;
+  CHECK(!upgraded.valid());
+  storage.blob.version = 99;
+  CHECK(!loadIntervals(storage, afterReset));
+  storage.length--;
+  CHECK(!loadIntervals(storage, afterReset));
+}
+
+void configurableIrrigationTests() {
+  IrrigationSettings settings;
+  CHECK(settings.valid() && settings.automaticMinutes == 1 && settings.manualCooldownSeconds == 60);
+  settings.automaticMinutes = 1441;
+  CHECK(!settings.valid());
+  settings.automaticMinutes = 0;
+  CHECK(!settings.valid());
+  settings.automaticMinutes = 1440;
+  for (uint32_t invalid : {0U, 4U, 6U, 301U}) {
+    settings.manualCooldownSeconds = invalid;
+    CHECK(!settings.valid());
+  }
+  settings.manualCooldownSeconds = 300;
+  CHECK(settings.valid());
+  EvaluationTimer timer;
+  timer.restart(UINT32_MAX - 100);
+  CHECK(!timer.due(59898, 1));
+  CHECK(timer.due(59899, 1));
+  CHECK(!timer.due(59900, 1));
+  timer.restart(60000);
+  CHECK(!timer.due(86459999, 1440));
+  CHECK(timer.due(86460000, 1440));
+  for (uint32_t duration : {1000U, 5000U, 10000U}) {
+    SafetyController controller(true, true);
+    controller.setManualCooldown(5);
+    controller.beginBootRest(0);
+    ready(controller, 4999);
+    CHECK(!controller.manualAvailable(4999));
+    CHECK(controller.start(request(1, duration), 4999, true) == Result::Cooldown);
+    CHECK(controller.manualAvailable(5000));
+    CHECK(controller.start(request(1, duration), 5000, true) == Result::Accepted);
+    controller.setSample(sample(5000 + duration - 1));
+    controller.tick(5000 + duration - 1, true);
+    CHECK(controller.running());
+    controller.tick(5000 + duration, true);
+    CHECK(!controller.running());
+    CHECK(controller.cooldownRemainingMs(5000 + duration) == 5000);
+    CHECK(controller.automaticCooldownMs(5000 + duration) == 60000);
+  }
+  SafetyController rejected(true);
+  ready(rejected);
+  for (uint32_t duration : {0U, 100U, 1001U, 10001U, 11000U}) {
+    CHECK(rejected.start(request(1, duration), 0, true) == Result::InvalidRequest);
+  }
+}
+
 void autonomousPolicyTests() {
   AutonomousPolicy policy;
-  CHECK(!policy.ready(30000, 1700000000000LL, 0));
+  CHECK(!policy.ready(30000, 1700000000000LL));
   policy.observe(sample(0, 20), 0, 35);
-  CHECK(!policy.ready(29999, 1700000000000LL, 0));
-  CHECK(!policy.ready(30000, 0, 0)); // Sem relogio, nao inicia apos reset.
-  CHECK(policy.ready(30000, 1700000000000LL, 0));
+  CHECK(!policy.ready(29999, 1700000000000LL));
+  CHECK(!policy.ready(30000, 0)); // Sem relogio, nao inicia apos reset.
+  CHECK(policy.ready(30000, 1700000000000LL));
   policy.reset();
-  CHECK(!policy.ready(30000, 1700000000000LL, 0));
+  CHECK(!policy.ready(30000, 1700000000000LL));
   policy.observe(sample(30001, 20), 30001, 35);
-  CHECK(!policy.ready(59999, 1700000000000LL, 0));
-  CHECK(policy.ready(60001, 1700000000000LL, 0));
-  CHECK(!policy.ready(60001, 1700000000000LL, 1699999999999LL));
-  CHECK(!policy.ready(60001, 1700000899999LL, 1700000000000LL));
-  CHECK(policy.ready(60001, 1700000900000LL, 1700000000000LL));
+  CHECK(!policy.ready(59999, 1700000000000LL));
+  CHECK(policy.ready(60001, 1700000000000LL));
+  AutonomousRest rest;
+  rest.reserve(1700000000000LL, 0);
+  CHECK(rest.pending(nullptr, 0, 1699999999999LL, 900000));
+  CHECK(rest.pending(nullptr, 0, 1700000899999LL, 900000));
+  CHECK(!rest.pending(nullptr, 0, 1700000900000LL, 900000));
+  CHECK(!rest.pending(nullptr, 0, 1700000060000LL, 60000));
+  rest.reserve(0, UINT32_MAX - 49);
+  CHECK(rest.pending(nullptr, 59949, 0, 60000));
+  CHECK(!rest.pending(nullptr, 59950, 0, 60000));
+  Event finished{};
+  finished.startedAtMs = 1000;
+  finished.actualDurationMs = 2500;
+  CHECK(rest.pending(&finished, 63499, 0, 60000));
+  CHECK(!rest.pending(&finished, 63500, 0, 60000));
   policy.observe(sample(61000, 80), 61000, 35);
-  CHECK(!policy.ready(62000, 1700001000000LL, 0));
+  CHECK(!policy.ready(62000, 1700001000000LL));
   policy.observe(sample(63000, 20), 63000, 35);
-  CHECK(!policy.ready(92999, 1700001000000LL, 0));
-  CHECK(policy.ready(93000, 1700001000000LL, 0));
+  CHECK(!policy.ready(92999, 1700001000000LL));
+  CHECK(policy.ready(93000, 1700001000000LL));
   SensorSample bad = sample(94000, 20);
   bad.valid = false;
   policy.observe(bad, 94000, 35);
-  CHECK(!policy.ready(130000, 1700001000000LL, 0));
+  CHECK(!policy.ready(130000, 1700001000000LL));
   policy.observe(sample(0, 20), 0, 35);
-  CHECK(!policy.ready(30000, 1700001000000LL, 1700002000000LL));
+  policy.pulseStarted();
+  policy.observe(sample(30000, 51), 30000, 35, 65);
+  CHECK(policy.continuing() && policy.ready(30000, 1700001000000LL));
+  SafetyController automatic(true, true);
+  automatic.setSample(sample(30000, 51));
+  CHECK(automatic.arm(30000, true) == Result::Accepted);
+  Request pulse = request(1, 7000, Mode::Automatic);
+  CHECK(automatic.start(pulse, 30000, true) == Result::NotDry);
+  CHECK(automatic.start(pulse, 30000, true, policy.continuing()) == Result::Accepted);
+  automatic.setSample(sample(31000, 65));
+  automatic.tick(31000, true);
+  CHECK(!automatic.running() && automatic.currentEvent()->reason == StopReason::TargetReached);
+  policy.observe(sample(31000, 65), 31000, 35, 65);
+  CHECK(!policy.continuing() && !policy.ready(31000, 1700001000000LL));
   AutonomousPolicy wrap;
   const uint32_t start = UINT32_MAX - 1000;
   wrap.observe(sample(start, 20), start, 35);
-  CHECK(wrap.ready(start + 30000, 1700001000000LL, 0));
+  CHECK(wrap.ready(start + 30000, 1700001000000LL));
 }
 }  // namespace
 
@@ -431,6 +568,8 @@ int main() {
   replayAndHistoryTests();
   budgetTests();
   wraparoundTests();
+  persistenceTests();
+  configurableIrrigationTests();
   autonomousPolicyTests();
   std::cout << "GardenSafety: " << checks << " checks passed.\n";
   return 0;

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../state/garden_controller.dart';
+import '../data/esp32_device.dart';
 import 'garden_widgets.dart';
 
 class DevicePanel extends StatelessWidget {
@@ -16,7 +17,13 @@ class DevicePanel extends StatelessWidget {
   Widget build(BuildContext context) {
     final device = controller.device;
     final state = device.snapshot;
-    final connected = device.error == null && state != null;
+    final connected = state != null;
+    final profile = state?.intervals?.automatic;
+    final seconds = controller.selectedManualSeconds;
+    final durationLabel = '$seconds ${seconds == 1 ? 'segundo' : 'segundos'}';
+    final durationMs = state?.command?['requestedDurationMs'] as int? ?? 0;
+    final remainingMs = state?.remainingMs ?? 0;
+    final sliderEnabled = connected && !state.running && !device.controlling;
     return Surface(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -58,9 +65,13 @@ class DevicePanel extends StatelessWidget {
           ),
           const SizedBox(height: 5),
           Text(
-            state?.autonomous == true
-                ? 'Rega automática do ESP32 ativa: abaixo de 35% por 30 s; '
-                      'pulso de até 30 s, com descanso de 15 min.'
+            !connected
+                ? 'Rega automática: estado não confirmado.'
+                : state.autonomous
+                ? profile == null
+                      ? 'Rega automática do ESP32 ativa.'
+                      : 'Rega automática: abaixo de ${formatMoisture(profile.minimum)}% por 30 s, até ${formatMoisture(profile.target)}%. '
+                            'Pulso de até ${formatPulse(profile.pulseMs)} s e descanso de ${profile.restMinutes} min.'
                 : 'Rega automática do ESP32 desativada.',
           ),
           if (controls && state?.autonomyConfigurable == true) ...[
@@ -73,7 +84,7 @@ class DevicePanel extends StatelessWidget {
                 'regando mesmo com o app fechado.',
               ),
               value: state!.autonomous,
-              onChanged: device.error != null ? null : device.setAutonomy,
+              onChanged: device.controlling ? null : device.setAutonomy,
             ),
           ],
           if (state?.command != null) ...[
@@ -86,6 +97,32 @@ class DevicePanel extends StatelessWidget {
           ],
           if (controls) ...[
             const SizedBox(height: 16),
+            Text(
+              'Duração manual: $durationLabel',
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+            Slider(
+              value: seconds.toDouble(),
+              min: 1,
+              max: (state?.maxManualSeconds ?? 10).toDouble(),
+              divisions: ((state?.maxManualSeconds ?? 10) - 1).clamp(1, 9),
+              label: durationLabel,
+              onChanged: sliderEnabled
+                  ? (value) => controller.selectManualSeconds(value.round())
+                  : null,
+              onChangeEnd: sliderEnabled
+                  ? (_) => controller.saveManualDuration()
+                  : null,
+            ),
+            if (state?.running == true && durationMs > 0) ...[
+              Text('Tempo restante: ${(remainingMs / 1000).ceil()} s'),
+              const SizedBox(height: 8),
+              LinearProgressIndicator(
+                value: (1 - remainingMs / durationMs).clamp(0.0, 1.0),
+                semanticsLabel: 'Progresso da irrigação',
+              ),
+              const SizedBox(height: 16),
+            ],
             Wrap(
               spacing: 10,
               runSpacing: 8,
@@ -97,8 +134,8 @@ class DevicePanel extends StatelessWidget {
                             context: context,
                             builder: (context) => AlertDialog(
                               title: const Text('Regar agora?'),
-                              content: const Text(
-                                'A bomba real pode ligar por até 5 segundos.',
+                              content: Text(
+                                'A bomba real pode ligar por até $durationLabel.',
                               ),
                               actions: [
                                 TextButton(
@@ -113,14 +150,22 @@ class DevicePanel extends StatelessWidget {
                               ],
                             ),
                           );
-                          if (confirm != true) return;
+                          if (confirm != true ||
+                              !context.mounted ||
+                              controller.device.snapshot?.bootId !=
+                                  state?.bootId ||
+                              controller.device.snapshot?.deviceId !=
+                                  state?.deviceId ||
+                              controller.selectedManualSeconds != seconds) {
+                            return;
+                          }
                           final ok = await controller.waterDevice();
                           if (context.mounted) {
                             ScaffoldMessenger.of(context).showSnackBar(
                               SnackBar(
                                 content: Text(
                                   ok
-                                      ? 'Comando finalizado. Confira a água no vaso.'
+                                      ? 'Comando de rega confirmado pelo ESP32.'
                                       : controller.error ?? 'Não foi possível confirmar a rega.',
                                 ),
                               ),
@@ -129,22 +174,22 @@ class DevicePanel extends StatelessWidget {
                         }
                       : null,
                   icon: const Icon(Icons.water_drop_outlined),
-                  label: const Text('Regar por até 5 s'),
+                  label: Text('Regar por $durationLabel'),
                 ),
                 OutlinedButton.icon(
-                  onPressed: device.link == null ? null : device.stop,
+                  onPressed: device.canStop ? device.stop : null,
                   icon: const Icon(Icons.stop_circle_outlined),
-                  label: const Text('Parar bomba'),
+                  label: const Text('Parar irrigação'),
                 ),
               ],
             ),
             const SizedBox(height: 10),
-            Text(
-              state != null && state.cooldownMs > 0
-                  ? 'Aguarde ${(state.cooldownMs / 1000).ceil()} s para regar novamente.'
-                  : 'A pausa de 15 min vale só para a rega automática. '
-                        'Parar interrompe o pulso atual.',
-            ),
+            if (connected && state.cooldownMs > 0)
+              Text(
+                'Aguarde ${(state.cooldownMs / 1000).ceil()} s para regar novamente.',
+              ),
+            if (controller.storageWarning != null)
+              Notice(controller.storageWarning!, error: true),
           ],
         ],
       ),
